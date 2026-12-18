@@ -27,11 +27,12 @@ class DRIVER_MONITOR_SETTINGS:
     # https://eur-lex.europa.eu/legal-content/EN/TXT/PDF/?uri=OJ:L_202501899
     self._ALERT_MIN_SPEED = 2.8  # 10 km/h
 
-    self._WHEELTOUCH_POLICY_ALERT_1_TIMEOUT = 5.
-    self._WHEELTOUCH_POLICY_ALERT_2_TIMEOUT = 15.
+    # alert 1/2 are lengthened to reduce nuisance prompts; alert 3 (terminal) stays stock
+    self._WHEELTOUCH_POLICY_ALERT_1_TIMEOUT = 10.
+    self._WHEELTOUCH_POLICY_ALERT_2_TIMEOUT = 18.
     self._WHEELTOUCH_POLICY_ALERT_3_TIMEOUT = 25.
-    self._VISION_POLICY_ALERT_1_TIMEOUT = 5.
-    self._VISION_POLICY_ALERT_2_TIMEOUT = 8.
+    self._VISION_POLICY_ALERT_1_TIMEOUT = 8.
+    self._VISION_POLICY_ALERT_2_TIMEOUT = 10.
     self._VISION_POLICY_ALERT_3_TIMEOUT = 13.
 
     # no response = alert_3 sustained for certain amount of time
