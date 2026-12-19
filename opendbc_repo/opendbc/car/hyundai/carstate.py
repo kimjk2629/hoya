@@ -1872,4 +1872,1994 @@ class CarState(CarStateBase):
       if curve["speed"] >= 250.0:
         continue
       distance = max(0.0, curve["target"] - self.totalDistance)
-      target_speed = max(self.vehicleNaviCurveLowerLimit, curve["speed"] * self.v
+      target_speed = max(self.vehicleNaviCurveLowerLimit, curve["speed"] * self.vehicleNaviCurveSpeedFactor)
+      safe_speed = target_speed / CV.MS_TO_KPH
+      decel_distance = max(0.0, distance - safe_speed * self.vehicleNaviCurveControlEnd)
+      preview_speed = math.sqrt(safe_speed ** 2 + 2.0 * self.vehicleNaviCurveDecelRate * decel_distance) * CV.MS_TO_KPH
+      candidates.append((preview_speed, distance, target_speed, curve, is_ramp))
+
+    if candidates:
+      _, distance, target_speed, curve, is_ramp = min(candidates, key=lambda item: item[0])
+      ret.vehicleNaviCurveDistance = distance
+      ret.vehicleNaviCurveSpeed = curve["speed"]
+      ret.vehicleNaviCurveTargetSpeed = target_speed
+      ret.vehicleNaviCurveCurvature = curve["curvature"]
+      ret.vehicleNaviCurveIsRamp = is_ramp
+
+  @staticmethod
+  def _decode_vehicle_navi_tbt(values, link_class=0):
+    """Decode Hyundai/Kia CAN-FD 0x2A3 (HU_CLU_PE_02) TBT into Carrot xTurnInfo (1..8) and meters."""
+    display_type = int(values.get("TBT_DISPLAY_TYPE", 0))
+    side_street = int(values.get("TBT_SIDE_STREET", 0))
+    is_carplay_tbt = side_street == 0xFFFF
+    direction = int(values.get("TBT_DIRECTION", 0))
+    bar_level = int(values.get("TBT_BAR_GRAPH_LEVEL", 0))
+    raw_dist = int(values.get("TBT_DISTANCE_TURN_POINT", 0xFFFF))
+    scale = int(values.get("TBT_SCALE", 0))
+    dec = int(values.get("TBT_DIST_DECIMAL", 0))
+    next_raw = int(values.get("TBT_NEXT_DISTANCE", 0xFFFF))
+    next_scale = int(values.get("TBT_NEXT_SCALE", 0xF))
+    next_dec = int(values.get("TBT_NEXT_DIST_DECIMAL", 0))
+
+    # 0x08=compass(no route), 0x09=recalculating, 0x03=arrived, 0x02=off-route/unmapped
+    if display_type in VEHICLE_NAVI_TBT_INACTIVE_TYPES or raw_dist == 0xFFFF or scale not in (0, 1):
+      return None
+
+    if scale == 1:
+      if dec > 9:
+        return None
+      dist_m = raw_dist * 1000.0 + dec * 100.0
+      step_m = 100.0
+    else:
+      dist_m = float(raw_dist)
+      if is_carplay_tbt:
+        step_m = 5.0
+      else:
+        step_m = 100.0 if raw_dist >= 300 else (10.0 if raw_dist >= 10 else 5.0)
+
+    if next_raw == 0xFFFF or next_scale not in (0, 1) or (next_scale == 1 and next_dec > 9):
+      next_dist_m = 0.0
+    elif next_scale == 1:
+      next_dist_m = next_raw * 1000.0 + next_dec * 100.0
+    else:
+      next_dist_m = float(next_raw)
+
+    # Verified EV4/ccNC 0x2A3 TBT_DISPLAY_TYPE -> Carrot xTurnInfo mapping (fail-closed on unknown codes).
+    # Verified straight/underpass/overpass/waypoint/highway-continuation codes emit turn_info=9
+    # (straight NOO guidance only; ATC steering/decel stays completely off, no false TG/turn icons).
+    # In CarPlay TMap projection (TBT_SIDE_STREET == 0xFFFF), 0x41 means straight continuation (NOT left fork),
+    # so we emit turn_info=9, and 0x93/0x95 are right IC/JC exit/curved ramps (turn_info=4).
+    if display_type == 0x46:  # city turn left
+      turn_info = 1
+    elif display_type == 0x47:  # slight left / left branch
+      turn_info = 3 if link_class in VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES else 1
+    elif not is_carplay_tbt and display_type in VEHICLE_NAVI_STOCK_ROUNDABOUT_TYPES:
+      turn_info = 10
+    elif is_carplay_tbt and display_type in (0x44, 0x45, 0x66):
+      # TMap roundabout guidance: right bypass, left exit, or traverse. Publish
+      # the maneuver for navigation without arming ordinary turn/fork control.
+      turn_info = 10
+    elif display_type in (0x43, 0x63):  # city turn right (0x63: compound right-then-left, verified 000003a8 seg7)
+      turn_info = 2
+    elif display_type == 0x51 or (display_type == 0x2C and direction == 0x0C):
+      # Stock-navi overpass right side-road exit (0x51 far -> 0x2C dir=0x0C close, verified 000003a6 seg2..7):
+      # fork right on controlled-access roads, city slight-right branch on surface roads (same pattern as 0x47).
+      turn_info = 4 if link_class in VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES else 2
+    elif display_type == 0x41:  # CarPlay TMap straight continuation vs stock-navi highway fork left
+      turn_info = 9 if is_carplay_tbt else 3
+    elif display_type == 0x42:  # highway JC/IC fork right; on surface roads CarPlay TMap uses 0x42 for slight right
+      turn_info = 2 if (is_carplay_tbt and link_class not in VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES) else 4
+    elif display_type in (0x93, 0x95, 0xA1, 0xA4, 0x11):  # highway JC/IC fork right, entry/exit/loop ramp right
+      turn_info = 4
+    elif display_type == 0x0D:  # close-range highway/ramp branch graphic (direction = 7.5 deg steps clockwise)
+      # TBT_BAR_GRAPH_LEVEL is a distance progress bar (0..15), NOT fork side: 000003a6 seg43 sent
+      # dir=0x2D (-22.5 deg, left fork after 0x47) with bar_level=3, which previously flipped left -> right.
+      if direction == 0x00:
+        turn_info = 3
+      elif 0x20 <= direction <= 0x2F:  # left-side branch (verified 0x2A=-45 deg, 0x2D=-22.5 deg after 0x47)
+        turn_info = 3 if link_class in VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES else 1
+      elif direction == 0x03:  # right-side branch (+22.5 deg after 0x42/0xA1/0x30)
+        turn_info = 4
+      else:
+        turn_info = 9
+    elif display_type in (0xB2, 0x30):  # tollgate (TG)
+      turn_info = 6
+    elif display_type == 0x48:  # U-turn (Carrot xTurnInfo=7: straight + stop-speed, no left-turn steering)
+      # On a freeway/IC/JC link a 0x48 is a ~180 deg loop connector, never a stop-and-turn U-turn: 0000039c (11/30
+      # 21:55) braked to a 1 km/h target and 7 km/h actual on an IC ramp. Keep NOO guidance and let curve control
+      # (vNAVI 0x094/0x098, vision) set the loop speed.
+      turn_info = 9 if link_class in VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES else 7
+    elif display_type in (0x70, 0x72):  # destination approach (Carrot xTurnInfo=8: arrive)
+      turn_info = 8
+    elif display_type in (0x2C, 0x2E, 0x4C, 0x54, 0x58, 0x5B, 0x73, 0x77, 0xB7):
+      # Stock-navi straight / underpass / overpass / tunnel / waypoint / highway continuation:
+      # keep ATC completely off while exposing straight NOO guidance (same as CarPlay 0x41).
+      turn_info = 9
+    else:
+      return None
+
+    return {
+      "turn_info": turn_info,
+      "dist_m": dist_m,
+      "step_m": step_m,
+      "next_dist_m": next_dist_m,
+      "display_type": display_type,
+      "carplay": is_carplay_tbt,
+    }
+
+  @staticmethod
+  def _stock_vehicle_navi_tbt_bias(raw_dist, v_ego):
+    """Expected true-minus-displayed distance right after a stock-navi 0x2A3 value steps down."""
+    if raw_dist >= 1000.0:
+      return VEHICLE_NAVI_TBT_STOCK_KM_BIAS_M
+    if raw_dist >= 300.0:
+      return max(VEHICLE_NAVI_TBT_STOCK_100M_MIN_BIAS_M,
+                 VEHICLE_NAVI_TBT_STOCK_100M_BIAS_M - VEHICLE_NAVI_TBT_STOCK_100M_LAG_S * max(0.0, v_ego))
+    if raw_dist >= 10.0:
+      return VEHICLE_NAVI_TBT_STOCK_10M_BIAS_M
+    return 0.0
+
+  def _vehicle_navi_carplay_tbt_pending(self, values, timestamp):
+    display_type = int(values.get("TBT_DISPLAY_TYPE", 0))
+    distance = int(values.get("TBT_DISTANCE_TURN_POINT", 0xFFFF))
+    key = (display_type, distance) if (
+      int(values.get("TBT_SIDE_STREET", 0)) == 0xFFFF and int(values.get("TBT_SCALE", 0)) == 0 and
+      display_type not in VEHICLE_NAVI_TBT_INACTIVE_TYPES and 0 <= distance <= VEHICLE_NAVI_TBT_CARPLAY_TRANSITION_DISTANCE_M
+    ) else None
+
+    previous = self.vehicleNaviCarPlayTbtKey
+    if key != previous:
+      # A reused short distance belongs to the previous icon until the distance changes or
+      # another CAN frame confirms it. Track unknown icons too: they can precede a known turn.
+      reused_distance = (key is not None and previous is not None and key[1] == previous[1] and
+                         0 < timestamp - self.vehicleNaviCarPlayTbtTimestamp <= VEHICLE_NAVI_TBT_TIMEOUT_NS)
+      self.vehicleNaviCarPlayTbtConfirmAfter = timestamp + VEHICLE_NAVI_TBT_CARPLAY_TRANSITION_CONFIRM_NS if reused_distance else 0
+      self.vehicleNaviCarPlayTbtKey = key
+    self.vehicleNaviCarPlayTbtTimestamp = timestamp
+    return key is not None and timestamp < self.vehicleNaviCarPlayTbtConfirmAfter
+
+  def _update_vehicle_navi_tbt(self, cp, ret, link_class):
+    # Other CAN-FD models can carry the same ECAN TBT protocol. Keep its
+    # optional receiver separate from their existing 32-byte camera DBC.
+    dedicated = getattr(self, "vehicle_navi_tbt_parser", None)
+    if dedicated is not None:
+      cp = dedicated
+      navi_tbt = cp.vl[CANFD_NAVI_TBT_MSG]
+    else:
+      navi_tbt = getattr(self, "navi_tbt_2a3", None)
+    if navi_tbt is None or CANFD_NAVI_TBT_MSG not in cp.ts_nanos:
+      self.vehicleNaviTbtAnchorKey = None
+      self.vehicleNaviCarPlayTbtKey = None
+      return False
+    dat = cp.dat.get(0x2A3, b"")
+    if len(dat) != 24 or dat[3:8] != b"\x00\x00\x00\x00\x00" or dat[22:24] != b"\x00\x00":
+      self.vehicleNaviTbtAnchorKey = None
+      self.vehicleNaviCarPlayTbtKey = None
+      return False
+    ts = self._vehicle_navi_message_timestamp(cp, CANFD_NAVI_TBT_MSG)
+    now = getattr(cp, "_last_update_nanos", ts)
+    if ts <= 0 or not (0 <= now - ts <= VEHICLE_NAVI_TBT_TIMEOUT_NS):
+      self.vehicleNaviTbtAnchorKey = None
+      self.vehicleNaviCarPlayTbtKey = None
+      return False
+    pending = self._vehicle_navi_carplay_tbt_pending(navi_tbt, ts)
+    ret.vehicleNaviTurnSource = 1  # Explicit TBT owns even unknown/cancel/pending icons.
+    decoded = self._decode_vehicle_navi_tbt(navi_tbt, link_class)
+    if decoded is not None and decoded["display_type"] in VEHICLE_NAVI_STOCK_ROUNDABOUT_TYPES and not self.canfd_ev4_navi:
+      decoded = None
+    if pending or decoded is None:
+      self.vehicleNaviTbtAnchorKey = None
+      # Keep the raw icon available to CarrotServ's existing hold for a prior city turn.
+      ret.vehicleNaviTurnDisplayType = int(navi_tbt.get("TBT_DISPLAY_TYPE", 0))
+      return pending
+    raw_dist = decoded["dist_m"]
+    previous = self.vehicleNaviTbtAnchorKey
+    if previous is not None and previous[3] != decoded["carplay"]:
+      previous = None
+    if not decoded["carplay"] and decoded["display_type"] == 0x43 and previous is not None and previous[0] == 10:
+      # EV4 000003ac: stock guidance switches from 0x60/0x69 to a short 0x43 at the roundabout entry.
+      # Keep the same exit guidance through the link-class transition. A distance jump starts a new turn.
+      entering = (previous[1] in VEHICLE_NAVI_STOCK_ROUNDABOUT_TYPES and
+                  previous[2] <= VEHICLE_NAVI_ROUNDABOUT_ENTRY_MAX_M and link_class == VEHICLE_NAVI_ROUNDABOUT_LINK_CLASS)
+      exiting = previous[1] == 0x43 and raw_dist < previous[2] + VEHICLE_NAVI_ROUNDABOUT_NEW_TURN_JUMP_M
+      if raw_dist <= VEHICLE_NAVI_ROUNDABOUT_EXIT_MAX_M and (entering or exiting):
+        decoded["turn_info"] = 10
+    key = (decoded["turn_info"], decoded["display_type"], int(round(raw_dist)), decoded["carplay"])
+    if key != previous:
+      # Only a genuine step-down of the same maneuver marks a rounding boundary; a fresh or changed maneuver
+      # (or CarPlay's 1 m countdown) is anchored at the displayed value.
+      stepped_down = previous is not None and previous[:2] == key[:2] and previous[2] > key[2]
+      bias = 0.0
+      if stepped_down and not decoded["carplay"] and self.canfd_ev4_navi:
+        bias = self._stock_vehicle_navi_tbt_bias(raw_dist, float(getattr(ret, "vEgo", 0.0)))
+      self.vehicleNaviTbtAnchorKey = key
+      self.vehicleNaviTbtAnchorDist = raw_dist + bias
+      self.vehicleNaviTbtAnchorOdom = self.totalDistance
+    traveled = max(0.0, self.totalDistance - self.vehicleNaviTbtAnchorOdom)
+    floor_dist = max(0.0, raw_dist - decoded["step_m"])
+    if decoded["carplay"] and traveled > max(VEHICLE_NAVI_TBT_CARPLAY_STALE_MIN_M, 2.0 * decoded["step_m"]):
+      floor_dist = 0.0  # frozen CarPlay distance: the displayed value no longer bounds the real one
+    interp_dist = max(floor_dist, self.vehicleNaviTbtAnchorDist - traveled)
+    ret.vehicleNaviTurnInfo = decoded["turn_info"]
+    ret.vehicleNaviTurnDistance = float(interp_dist)
+    ret.vehicleNaviTurnNextDistance = float(decoded["next_dist_m"])
+    ret.vehicleNaviTurnDisplayType = decoded["display_type"]
+    ret.vehicleNaviAvailable = True
+    return False
+
+  def _vehicle_navi_section_route_exits_early(self, ret):
+    # The route leaves a known EV4 section before its end camera: no average can be measured, so no cap.
+    section = getattr(self, "ev4Section", None)
+    if section is None or "end" not in section:
+      return False
+    turn_info = int(getattr(ret, "vehicleNaviTurnInfo", -1))
+    if turn_info not in VEHICLE_NAVI_ROUTE_EXIT_TURN_INFOS:
+      return False
+    turn_point = self.totalDistance + max(0.0, float(getattr(ret, "vehicleNaviTurnDistance", 0.0)))
+    return turn_point <= section["end"] - VEHICLE_NAVI_SECTION_ROUTE_EXIT_MARGIN_M
+
+  def _clear_vehicle_navi_route_filtered_events(self):
+    if self.vehicleNaviCanControl < 2:
+      return
+
+    filtered_types = ("bump",) if self.vehicleNaviCanControl == 2 else ("camera", "bump")
+    self.vehicleNaviEvents = [event for event in self.vehicleNaviEvents if event["type"] not in filtered_types]
+    if self.vehicleNaviCameraStatusEvent is not None and self.vehicleNaviCameraStatusEvent not in self.vehicleNaviEvents:
+      self.vehicleNaviCameraStatusEvent = None
+      self.vehicleNaviCameraTarget = None
+    if self.vehicleNaviCanControl == 3:
+      self._clear_vehicle_navi_speed_zone()
+
+  def _clear_vehicle_navi_school_zone(self):
+    self.vehicleNaviSchoolZoneActive = False
+    self.vehicleNaviSchoolZoneStartDistance = self.totalDistance
+    self.vehicleNaviSchoolZoneUsesCameraStatus = False
+    self.vehicleNaviSchoolZoneUsesNaviStatus = False
+    self.vehicleNaviSchoolZoneLostNanos = None
+
+  def _update_ev4_navi_status(self, cp, cp_alt):
+    # EV4 never reports MapSource=2 for school zones on E-CAN 0x364. Its A-CAN
+    # 0x380/24B shows the cluster limit (byte 12) and warning code (byte 10).
+    previous = getattr(self, "ev4NaviStatus", None)
+    self.ev4NaviStatus = None
+    if not self.canfd_ev4_navi or not self.is_metric:
+      return
+    if not self._pv5_navi_message_fresh(cp, cp_alt, CANFD_NAVI_STATUS_MSG, 0x380, 24):
+      return
+    raw = cp_alt.dat.get(0x380, b"")
+    self.ev4NaviStatus = (raw[12], raw[10])
+    if raw[10] == EV4_NAVI_SECTION_ALERT and self.ev4NaviStatus != previous:
+      now_ns = cp._last_update_nanos
+      cam_pass_ns = getattr(self, "vehicleNaviLastCamPassNanos", 0)
+      notice = getattr(self, "ev4SectionNotice", None)
+      self._log_ev4_section("status_alert", now_ns, speed_kph=raw[12],
+                           camera_end_ns=cam_pass_ns or None, camera_speed_kph=getattr(self, "vehicleNaviLastCamPassSpeed", 0.0),
+                           merge_pending=getattr(self, "vehicleNaviMergePending", False),
+                           last_merge_ns=getattr(self, "vehicleNaviMergeNanos", 0) or None,
+                           last_notice_ns=notice[2] if notice is not None else None,
+                           has_candidate=self.ev4Section is not None)
+
+  def _log_ev4_section(self, action, now_ns, **fields):
+    cloudlog.event("ev4_vnavi_section", action=action, can_mono_ns=now_ns,
+                   distance_m=round(self.totalDistance, 1), **fields)
+
+  def _log_ev4_section_notice(self, section, timestamp, accepted):
+    offset, length, speed, path = section
+    key = (length, speed, path, accepted)
+    start = self.totalDistance + offset
+    previous = getattr(self, "ev4SectionNotice", None)
+    if previous is None or previous[0] != key or abs(previous[1] - start) > EV4_SECTION_START_SYNC_MARGIN:
+      self._log_ev4_section("announcement", timestamp, start_in_m=offset, length_m=length,
+                           speed_kph=speed, path_index=path, accepted=accepted)
+    self.ev4SectionNotice = (key, start, timestamp)
+
+  def _log_ev4_section_control(self, now_ns, speed):
+    previous = getattr(self, "ev4SectionControlSpeed", 0.0)
+    if speed != previous:
+      self._log_ev4_section("control_started" if speed else "control_ended", now_ns,
+                           speed_kph=speed or previous)
+      self.ev4SectionControlSpeed = speed
+
+  def _clear_vehicle_navi_speed_zone(self):
+    self.vehicleNaviSpeedZoneActive = False
+    self.vehicleNaviSpeedZoneSpeed = 0.0
+    self.vehicleNaviSpeedZoneUsesPosition = False
+    self.vehicleNaviSpeedZoneUsesNaviStatus = False
+    self.vehicleNaviSpeedZoneLostNanos = None
+    self.vehicleNaviSectionMergeIgnored = False
+
+  def _update_vehicle_navi_merge_and_cam_state(self, link_class, hda_fresh, cam_active, cam_speed, now_ns):
+    if hda_fresh:
+      prev_lc = getattr(self, "vehicleNaviPrevLinkClass", None)
+      if prev_lc is not None and prev_lc != link_class:
+        ramp_to_main = prev_lc in (2, 3) and link_class not in (2, 3)
+        non_freeway_to_freeway = prev_lc in (0, 4, 5) and link_class == 1
+        if self.canfd_ev4_navi:
+          self._log_ev4_section("link_changed", now_ns, from_class=prev_lc, to_class=link_class,
+                               merge=ramp_to_main or non_freeway_to_freeway, left_freeway=prev_lc == 1 and link_class != 1)
+        if ramp_to_main or non_freeway_to_freeway:
+          self.vehicleNaviMergePending = True
+          self.vehicleNaviMergeDistance = self.totalDistance
+          self.vehicleNaviMergeNanos = now_ns
+          self.vehicleNaviLastCamPassDist = None
+          self.vehicleNaviLastCamPassSpeed = 0.0
+          self.vehicleNaviLastCamPassNanos = 0
+          if cam_active:
+            self.vehicleNaviCamWarnStartDist = self.totalDistance
+            self.vehicleNaviCamWarnStartNanos = now_ns
+      self.vehicleNaviPrevLinkClass = link_class
+
+    if getattr(self, "vehicleNaviMergePending", False):
+      dist_since_merge = self.totalDistance - getattr(self, "vehicleNaviMergeDistance", self.totalDistance)
+      ns_since_merge = (now_ns - getattr(self, "vehicleNaviMergeNanos", now_ns)) if now_ns > 0 and getattr(self, "vehicleNaviMergeNanos", 0) > 0 else 0
+      if dist_since_merge > VEHICLE_NAVI_MERGE_SECTION_WINDOW_M or ns_since_merge > VEHICLE_NAVI_MERGE_SECTION_WINDOW_NS:
+        self.vehicleNaviMergePending = False
+
+    prev_cam_active = getattr(self, "vehicleNaviCamWarnActive", False)
+    prev_cam_speed = getattr(self, "vehicleNaviCamWarnSpeed", 0.0)
+    if cam_active:
+      if not prev_cam_active or (cam_speed > 0 and prev_cam_speed > 0 and abs(cam_speed - prev_cam_speed) >= 1.0):
+        self.vehicleNaviCamWarnStartDist = self.totalDistance
+        self.vehicleNaviCamWarnStartNanos = now_ns
+      self.vehicleNaviCamWarnActive = True
+      if cam_speed > 0:
+        self.vehicleNaviCamWarnSpeed = cam_speed
+    elif prev_cam_active:
+      if self.canfd_ev4_navi:
+        # A falling warning is evidence to correlate with the route, not proof of passage.
+        self._log_ev4_section("camera_warning_ended", now_ns, speed_kph=prev_cam_speed,
+                             hda_fresh=hda_fresh, link_class=link_class, merge_pending=getattr(self, "vehicleNaviMergePending", False))
+      self.vehicleNaviLastCamPassDist = self.totalDistance
+      self.vehicleNaviLastCamPassSpeed = prev_cam_speed
+      self.vehicleNaviLastCamPassNanos = now_ns
+      self.vehicleNaviCamWarnActive = False
+      self.vehicleNaviCamWarnSpeed = 0.0
+      if getattr(self, "vehicleNaviMergePending", False):
+        self.vehicleNaviMergePending = False
+
+  def _vehicle_navi_start_cam_passed_recently(self, section_speed, now_ns):
+    last_dist = getattr(self, "vehicleNaviLastCamPassDist", None)
+    if last_dist is None:
+      return False
+    dist_since = self.totalDistance - last_dist
+    if not (0.0 <= dist_since <= EV4_SECTION_START_CAM_CONFIRM_DIST):
+      return False
+    last_ns = getattr(self, "vehicleNaviLastCamPassNanos", 0)
+    if now_ns > 0 and last_ns > 0 and not (0 <= now_ns - last_ns <= EV4_SECTION_START_CAM_CONFIRM_NS):
+      return False
+    last_speed = getattr(self, "vehicleNaviLastCamPassSpeed", 0.0)
+    return last_speed <= 0 or section_speed <= 0 or abs(last_speed - section_speed) < 1.0
+
+  def _vehicle_navi_start_cam_approached(self, section_speed, now_ns):
+    if self._vehicle_navi_start_cam_passed_recently(section_speed, now_ns):
+      return True
+    if not getattr(self, "vehicleNaviCamWarnActive", False):
+      return False
+    warn_speed = getattr(self, "vehicleNaviCamWarnSpeed", 0.0)
+    if warn_speed > 0 and section_speed > 0 and abs(warn_speed - section_speed) >= 1.0:
+      return False
+    warn_dist = self.totalDistance - getattr(self, "vehicleNaviCamWarnStartDist", self.totalDistance)
+    warn_ns = (now_ns - getattr(self, "vehicleNaviCamWarnStartNanos", now_ns)) if now_ns > 0 and getattr(self, "vehicleNaviCamWarnStartNanos", 0) > 0 else 0
+    return warn_dist >= VEHICLE_NAVI_START_CAM_MIN_APPROACH_M or warn_ns >= VEHICLE_NAVI_START_CAM_MIN_APPROACH_NS
+
+  def _vehicle_navi_recent_merge_without_start_cam(self, section_speed, now_ns):
+    if not getattr(self, "vehicleNaviMergePending", False):
+      return False
+    return not self._vehicle_navi_start_cam_approached(section_speed, now_ns)
+
+  def _finish_ev4_navi_section(self):
+    finished_speed = self.ev4Section["speed"] if self.ev4Section is not None else 0.0
+    self.ev4Section = self.ev4NextSection
+    self.ev4NextSection = None
+    self.ev4SectionMismatchNanos = None
+    if (finished_speed > 0 and self.vehicleNaviSpeedZoneActive and
+        getattr(self, "vehicleNaviSpeedZoneUsesNaviStatus", False) and
+        abs(self.vehicleNaviSpeedZoneSpeed - finished_speed) < 1.0):
+      self._clear_vehicle_navi_speed_zone()
+
+  def _latch_ev4_navi_section(self, section):
+    offset, length, speed, _ = section
+    start = self.totalDistance + offset
+    same_pending = (self.ev4Section is not None and not self.ev4Section.get("entered") and
+                    self.ev4Section["speed"] == speed and abs(self.ev4Section["start"] - start) <= 200.0)
+    cam_now_matching = (getattr(self, "ev4_map_cam_active", False) and
+                        (self.ev4_map_cam_speed == 0 or abs(self.ev4_map_cam_speed - speed) < 1.0))
+    candidate = {
+      "start": start,
+      "end": start + length,
+      "speed": speed,
+      "entered": False,
+      "end_snapped": False,
+      "start_cam_seen": (self.ev4Section.get("start_cam_seen", False) if same_pending else False) or cam_now_matching,
+      "hda_seen_before_start": self.ev4Section.get("hda_seen_before_start", False) if same_pending else False,
+    }
+    if (self.ev4Section is not None and
+        (self.ev4Section.get("entered") or self.totalDistance >= self.ev4Section["start"]) and
+        start > self.ev4Section["end"] - 100.0):
+      self.ev4NextSection = candidate
+    else:
+      self.ev4Section = candidate
+      self.ev4NextSection = None
+      self.ev4SectionMismatchNanos = None
+
+  def _update_ev4_navi_section(self, cp, ret=None, speed_limit_cam=False):
+    """Latch a 0x094 section announcement and report whether the car is inside it now."""
+    if not self.canfd_ev4_navi:
+      return False
+    hda_cam_active = bool(speed_limit_cam)
+    hda_cam_speed = float(getattr(ret, "speedLimit", 0.0)) if ret is not None else 0.0
+    hda_road_limit = 0.0
+    hda_fresh = False
+    hda_now = getattr(cp, "_last_update_nanos", 0)
+    if self.hda_info_4a3 is not None and self.hda_info_msg in getattr(cp, "ts_nanos", {}):
+      hda_ts = self._vehicle_navi_message_timestamp(cp, self.hda_info_msg)
+      hda_now = getattr(cp, "_last_update_nanos", hda_ts)
+      if hda_ts > 0 and 0 <= hda_now - hda_ts <= VEHICLE_NAVI_HDA_TIMEOUT_NS:
+        hda_fresh = True
+        raw_spd = int(self.hda_info_4a3.get("SPEED_LIMIT", 0))
+        if 0 < raw_spd < 255:
+          hda_road_limit = raw_spd * (1.0 if self.is_metric else CV.MPH_TO_KPH)
+        if not hda_cam_active and int(self.hda_info_4a3.get("MapSource", 0)) == 2:
+          hda_cam_active = True
+          if hda_cam_speed <= 0:
+            hda_cam_speed = hda_road_limit
+
+    map_cam_falling = self.ev4_map_cam_active and not hda_cam_active
+    prev_cam_speed = self.ev4_map_cam_speed
+    self.ev4_map_cam_active = hda_cam_active
+    if hda_cam_active and hda_cam_speed > 0:
+      self.ev4_map_cam_speed = hda_cam_speed
+    elif not hda_cam_active:
+      self.ev4_map_cam_speed = 0.0
+
+    timestamp = self._vehicle_navi_message_timestamp(cp, CANFD_NAVI_PROSHORT_MSG)
+    if self.navi_proshort_094 is not None and timestamp > self.vehicleNaviProshortTimestamp:
+      self.vehicleNaviProshortTimestamp = timestamp
+      section = self._decode_ev4_navi_section(self.navi_proshort_094)
+      if section is not None:
+        accepted = timestamp > self.vehicleNaviRouteResetTimestamp and self._vehicle_navi_profile_allowed("camera", {"path_index": section[3]})
+        self._log_ev4_section_notice(section, timestamp, accepted)
+        if accepted:
+          self._latch_ev4_navi_section(section)
+
+    if self.ev4Section is None:
+      return False
+    if not self.vehicleNaviCanControl:
+      self.ev4Section = None
+      self.ev4NextSection = None
+      self.ev4SectionMismatchNanos = None
+      return False
+    while self.ev4Section is not None and self.totalDistance >= self.ev4Section["end"]:
+      self._finish_ev4_navi_section()
+    if self.ev4Section is None:
+      return False
+
+    if not self.ev4Section.get("entered"):
+      if (hda_fresh and
+          self.ev4Section["start"] - EV4_SECTION_START_CAM_APPROACH_MARGIN <= self.totalDistance < self.ev4Section["start"]):
+        self.ev4Section["hda_seen_before_start"] = True
+      if hda_cam_active and (hda_cam_speed == 0 or abs(hda_cam_speed - self.ev4Section["speed"]) < 1.0):
+        self.ev4Section["start_cam_seen"] = True
+
+    if map_cam_falling and (prev_cam_speed == 0 or abs(prev_cam_speed - self.ev4Section["speed"]) < 1.0):
+      if ((self.ev4Section.get("entered") or self.totalDistance >= self.ev4Section["start"]) and
+          abs(self.totalDistance - self.ev4Section["end"]) <= EV4_SECTION_END_SYNC_MARGIN):
+        self._finish_ev4_navi_section()
+        if self.ev4Section is None:
+          return False
+      elif (not self.ev4Section.get("entered") and
+            abs(self.totalDistance - self.ev4Section["start"]) <= EV4_SECTION_START_SYNC_MARGIN):
+        delta = self.totalDistance - self.ev4Section["start"]
+        self.ev4Section["start"] = self.totalDistance
+        self.ev4Section["start_cam_seen"] = True
+        self.ev4Section["entered"] = True
+        if not self.ev4Section.get("end_snapped"):
+          self.ev4Section["end"] += delta
+
+    if self.totalDistance < self.ev4Section["start"]:
+      # The announcement often arrives on the approach road or ramp, whose
+      # limit differs (40/70/90 before 90/80 sections on 2026-11-22).
+      return False
+    if not self.ev4Section.get("entered"):
+      # If live 0x364 was observed approaching the start gate without ever showing
+      # the start camera warning (MapSource=2), or the car merged without passing
+      # a start camera, do not activate section-average control.
+      if (self.ev4Section.get("hda_seen_before_start") and not self.ev4Section.get("start_cam_seen")) or \
+         (not self.ev4Section.get("start_cam_seen") and
+          self._vehicle_navi_recent_merge_without_start_cam(self.ev4Section["speed"], hda_now)):
+        if self.totalDistance >= self.ev4Section["start"] + EV4_SECTION_START_SYNC_MARGIN:
+          self._finish_ev4_navi_section()
+        return False
+    self.ev4Section["entered"] = True
+    status_limit = self.ev4NaviStatus[0] if self.ev4NaviStatus is not None else 0
+    limit = status_limit if status_limit > 0 else hda_road_limit
+    if limit and abs(limit - self.ev4Section["speed"]) >= 1.0:
+      now = cp._last_update_nanos
+      if self.ev4SectionMismatchNanos is None:
+        self.ev4SectionMismatchNanos = now
+      elif now - self.ev4SectionMismatchNanos >= EV4_SECTION_LIMIT_MISMATCH_NS:
+        self._finish_ev4_navi_section()
+      return False
+    self.ev4SectionMismatchNanos = None
+    return True
+
+  def _ev4_navi_status_zone_ended(self, speed, lost_attr, now):
+    status = self.ev4NaviStatus
+    if status is None or status[0] not in (0, speed):
+      return True
+    if status[0] == speed or status[1] != 0:
+      setattr(self, lost_attr, None)
+      return False
+    lost = getattr(self, lost_attr)
+    if lost is None:
+      setattr(self, lost_attr, now)
+      return False
+    return now - lost >= VEHICLE_NAVI_SCHOOL_ZONE_EV4_RELEASE_NS
+
+  def _is_alt_legacy_navi_arch(self):
+    # 표준 세그먼트(0x4B9)를 쓰지 않고 대체 POSITION(0x4DE) 또는 세그먼트(0x4B5)를
+    # 수신하는 현대·기아·제네시스 CAN FD 순정내비 아키텍처 여부.
+    return (not self.canfd_wrapped_navi and not self.canfd_ev4_navi and
+            not self.vehicleNaviSegment4b9Seen and
+            (self.vehicleNaviPosition4deSeen or self.vehicleNaviSegment4b5Seen))
+
+  def _gv80_update_road_horizon(self, start_distance, road_class):
+    # 0x4B4/0x4B5 호라이즌(전방 구간별 도로등급)에 한 구간을 반영한다. 새 구간 시작점보다
+    # 뒤(15m 여유)에 있는 옛 항목은 새 항목이 대체하므로 버리되, 현재 위치를
+    # 커버하는 가장 최근 항목은 새 구간이 시작되기 전까지 현재 등급의 근거라
+    # 버리지 않는다. 새 구간은 항상 현재 위치보다 앞에서 시작하므로, 커버
+    # 항목을 지우면 그 사이 구간에서 현재 등급이 불명(None)이 된다.
+    if road_class <= 0:
+      return
+    cover = None
+    for entry in self.vehicleNaviRoadHorizon:
+      if entry[0] <= self.totalDistance:
+        cover = entry
+    horizon = [entry for entry in self.vehicleNaviRoadHorizon if entry[0] < start_distance - 15.0]
+    if cover is not None and cover not in horizon:
+      horizon.append(cover)
+    horizon.append((start_distance, road_class))
+    horizon.sort(key=lambda entry: entry[0])
+    behind = [i for i, entry in enumerate(horizon) if entry[0] <= self.totalDistance]
+    if len(behind) > 1:
+      horizon = horizon[behind[-1]:]
+    if len(horizon) > 32:
+      # 앞쪽(현재 위치와 가까운 미래)부터 남긴다. 먼 미래를 남기고 가까운
+      # 등급 경계를 버리면, 그 경계를 지날 때 현재 등급을 잘못 읽는다.
+      horizon = horizon[:32]
+    self.vehicleNaviRoadHorizon = horizon
+
+  def _gv80_current_road_class(self):
+    # 현재 주행 지점의 도로등급. 커버하는 호라이즌 항목이 없으면 None(불명).
+    current = None
+    for start_distance, road_class in self.vehicleNaviRoadHorizon:
+      if start_distance > self.totalDistance:
+        break
+      current = road_class
+    return current
+
+  def _gv80_bump_output_allowed(self):
+    # 방지턱 출력 게이트: 지금 달리는 도로가 생활·이면도로(등급 6)이거나
+    # 스쿨존일 때만 허용한다. 큰 도로(등급 1·4·5)의 종류6은 전수 유령이었고
+    # 실물은 전부 등급 6·스쿨존에서만 나왔다 (2026-11-22~23 전수 검증).
+    if self.vehicleNaviSchoolZoneActive:
+      return True
+    return self._gv80_current_road_class() == 6
+
+  def _gv80_bump_event_allowed(self, event, v_ego, on_controlled_access_road, speed_limit=0.0):
+    # 기본 허용(등급 6 또는 스쿨존) 외에, 보조간선/해안도로 등 등급 5(FRC 5)에서는
+    # 비고속·비자동차전용도로·제한속도 60 미만이며 250m 이내로 근접 재확인(reconfirmed)된
+    # 실물 방지턱만 허용한다. 단일 버스트 유령(9/9건)을 차단하고 재확인 실물(3/3건)만 통과
+    # (2026-11-26 217세그먼트 IMU 충격 실측).
+    if self._gv80_bump_output_allowed():
+      return True
+    if on_controlled_access_road or self._gv80_current_road_class() != 5:
+      return False
+    if speed_limit >= VEHICLE_NAVI_GV80_FRC5_BUMP_MAX_SPEED_LIMIT:
+      return False
+    if not event.get("reconfirmed", False):
+      return False
+    min_offset = event.get("min_offset", event["target"] - self.totalDistance)
+    return (v_ego <= VEHICLE_NAVI_GV80_FRC5_BUMP_MAX_SPEED and
+            min_offset <= VEHICLE_NAVI_GV80_FRC5_BUMP_MAX_MIN_OFFSET)
+
+  def _gv80_prune_bumps_on_reset(self, road_class_4b4):
+    # 0x4B4 path_index == 0 리셋 시 직진·완만 주행(직전 3초 최대 |조향각| < 60°)이고
+    # 큰 도로(FRC 1~4) 진입이 아니면 호라이즌 재동기화로 보고 방지턱 큐를 보존한다.
+    # 실제 교차로 회전·유턴 또는 큰 도로 진입 시에는 120m 이내 방지턱과 그 뒤 60m 이내로
+    # 연쇄 연결된 연속 쌍(최대 180m)만 보존하고 옛 경로의 먼 잔여물은 버린다.
+    steer_hist = getattr(self, "vehicleNaviGv80SteerHistory", None)
+    max_abs_steer = max(steer_hist, default=0.0) if steer_hist else 0.0
+    major_road_entry = 1 <= road_class_4b4 <= 4
+    if max_abs_steer < VEHICLE_NAVI_GV80_RESET_TURN_STEER_DEG and not major_road_entry:
+      return
+
+    keep_ids = set()
+    last_kept_target = None
+    for event in self.vehicleNaviEvents:
+      if event["type"] != "bump":
+        continue
+      dist = event["target"] - self.totalDistance
+      if dist <= VEHICLE_NAVI_GV80_BUMP_RESET_KEEP_DISTANCE:
+        keep_ids.add(id(event))
+        last_kept_target = event["target"]
+      elif (last_kept_target is not None and
+            event["target"] - last_kept_target <= VEHICLE_NAVI_GV80_BUMP_PAIR_CHAIN_GAP and
+            dist <= VEHICLE_NAVI_GV80_BUMP_PAIR_MAX_KEEP):
+        keep_ids.add(id(event))
+        last_kept_target = event["target"]
+
+    self.vehicleNaviEvents = [event for event in self.vehicleNaviEvents
+                              if event["type"] != "bump" or id(event) in keep_ids]
+
+  def _pv5_navi_message_fresh(self, cp, parser, name, address, size):
+    if parser is None:
+      return False
+    timestamp = self._vehicle_navi_message_timestamp(parser, name)
+    age = cp._last_update_nanos - timestamp
+    return (timestamp > 0 and 0 <= age <= CANFD_NAVI_STATUS_TIMEOUT_NS and
+            not parser.bus_timeout and len(parser.dat.get(address, b"")) == size)
+
+  def _update_pv5_camera_warning(self, cp, cp_alt):
+    # A-CAN 0x380 bit 6 pulses for about five seconds; neither its falling
+    # edge nor byte value 0x04 proves passage. Finish an associated distance
+    # event by traveled distance, then consume its map warning so it cannot
+    # restart a virtual distance or claim the next same-speed preview.
+    event = self.vehicleNaviCameraStatusEvent
+    if event is not None and event["target"] <= self.totalDistance:
+      self.pv5_completed_camera_speed = event["speed"]
+      self.vehicleNaviEvents = [candidate for candidate in self.vehicleNaviEvents if candidate is not event]
+      self.vehicleNaviCameraStatusEvent = None
+
+    fresh = (self._pv5_navi_message_fresh(cp, cp, CANFD_HDA_INFO_MSG, 0x364, 16) and
+             self._pv5_navi_message_fresh(cp, cp_alt, CANFD_NAVI_STATUS_MSG, 0x380, 24) and
+             self.hda_info_4a3 is not None and self.navi_status_380 is not None)
+    speed = self.hda_info_4a3["SPEED_LIMIT"] * (1 if self.is_metric else CV.MPH_TO_KPH) if fresh else 0
+    map_warning = fresh and int(self.hda_info_4a3["MapSource"]) == 2 and 0 < self.hda_info_4a3["SPEED_LIMIT"] < 255
+    previous_speed = self.vehicleNaviCameraStatusSpeed or self.pv5_completed_camera_speed
+    if not map_warning or (previous_speed and speed != previous_speed):
+      # PV5 has no decoded current-route/path signal. Stored distance alone
+      # cannot authorize control after navigation cancels or changes its warning.
+      # Flush every camera, including future previews, and consume the cached
+      # profile so it cannot reinsert the old route's distance in this update.
+      self.vehicleNaviEvents = [candidate for candidate in self.vehicleNaviEvents if candidate["type"] != "camera"]
+      self.vehicleNaviCameraStatusEvent = None
+      self.vehicleNaviCameraTarget = None
+      self.vehicleNaviCameraStatusTarget = None
+      self.vehicleNaviCameraStatusSpeed = 0
+      profile_event = (self._classify_vehicle_navi_profile(self._decode_vehicle_navi_profile(self.navi_profile_4be))
+                       if self.navi_profile_4be is not None else None)
+      if profile_event is not None and profile_event[0] == "camera":
+        self.vehicleNaviProfileTimestamp = max(self.vehicleNaviProfileTimestamp,
+                                             self._vehicle_navi_message_timestamp(cp, self.navi_profile_msg))
+
+    if not fresh:
+      return False
+    if not map_warning or speed != self.pv5_completed_camera_speed:
+      self.pv5_completed_camera_speed = 0
+    return map_warning and self.pv5_completed_camera_speed == 0
+
+  def _update_pv5_navi_section(self, cp, cp_alt):
+    # PV5 byte 10 bit 4 pulses at entry and again within the section (about
+    # five seconds in the 2026-09-07 logs). Latch only its
+    # rising edge, and require fresh, agreeing navigation limits to retain it.
+    status_valid = self._pv5_navi_message_fresh(cp, cp_alt, CANFD_NAVI_STATUS_MSG, 0x380, 24)
+    hda_valid = self._pv5_navi_message_fresh(cp, cp, CANFD_HDA_INFO_MSG, 0x364, 16)
+    if not status_valid or not hda_valid or self.navi_status_380 is None or self.hda_info_4a3 is None:
+      self._clear_vehicle_navi_speed_zone()
+      # After a dropout, observe an alert-low frame before accepting a new
+      # rising edge. A repeated old high must not resurrect a released cap.
+      self.pv5_section_start_prev = True
+      return
+
+    start = bool(self.navi_status_380["SECTION_ALERT"])
+    rising = start and not self.pv5_section_start_prev
+    self.pv5_section_start_prev = start
+    speed = int(self.navi_status_380["SPEED_LIMIT"])
+    valid_limit = (30 < speed <= 150 and speed % 5 == 0 and
+                   speed == int(self.hda_info_4a3["SPEED_LIMIT"]) and
+                   int(self.hda_info_4a3["MapSource"]) == 2)
+    if not self.vehicleNaviCanControl or not valid_limit:
+      self._clear_vehicle_navi_speed_zone()
+      return
+
+    speed_kph = speed if self.is_metric else speed * CV.MPH_TO_KPH
+    if self.vehicleNaviSpeedZoneActive and speed_kph != self.vehicleNaviSpeedZoneSpeed:
+      self._clear_vehicle_navi_speed_zone()
+    if rising:
+      now_ns = getattr(cp, "_last_update_nanos", 0)
+      if not self.vehicleNaviSpeedZoneActive:
+        self.vehicleNaviSectionMergeIgnored = self._vehicle_navi_recent_merge_without_start_cam(speed_kph, now_ns)
+        if not self.vehicleNaviSectionMergeIgnored:
+          self.vehicleNaviMergePending = False
+      self.vehicleNaviSpeedZoneActive = True
+      self.vehicleNaviSpeedZoneSpeed = speed_kph
+
+  @staticmethod
+  def _vehicle_navi_curve_timestamp(cp, name):
+    layouts = {
+      CANFD_NAVI_PROSHORT_MSG: (0x094, 32), CANFD_NAVI_RAMP_MSG: (0x098, 16),
+      CANFD_NAVI_STUB_MSG: (0x09A, 24), CANFD_NAVI_SEGMENT_MSG: (0x099, 24),
+      LEGACY_NAVI_PROSHORT_MSG: (0x4BA, 8), LEGACY_NAVI_PROSHORT_4B7_MSG: (0x4B7, 8),
+      LEGACY_NAVI_RAMP_4B0_MSG: (0x4B0, 8), LEGACY_NAVI_STUB_MSG: (0x4BF, 8),
+      "NEW_MSG_4B9": (0x4B9, 8), "HDA_INFO_4A3": (0x4A3, 8), CANFD_HDA_INFO_MSG: (0x364, 16),
+    }
+    address, size = layouts[name]
+    if len(cp.dat.get(address, b"")) != size:
+      return 0
+    stamp = CarState._vehicle_navi_message_timestamp(cp, name)
+    now = getattr(cp, "_last_update_nanos", 0)
+    return stamp if stamp > 0 and 0 <= now - stamp <= VEHICLE_NAVI_HDA_TIMEOUT_NS else 0
+
+  @staticmethod
+  def _vehicle_navi_message_timestamp(cp, name):
+    return max(cp.ts_nanos.get(name, {}).values(), default=0)
+
+  @staticmethod
+  def _decode_vehicle_navi_segment(values):
+    raw = sum(int(values.get(f"BYTE_{i + 1}", 0)) << (i * 8) for i in range(8))
+    return {
+      "offset": raw & 0x1fff,
+      "path_index": (raw >> 13) & 0x3f,
+      "calculated_route": (raw >> 22) & 0x3,
+      "functional_road_class": (raw >> 24) & 0x7,
+    }
+
+  def _update_vehicle_navi_segment_road_horizon(self, segment, *, reset=False, path_changed=False):
+    # 0x099/0x4B9 ADASIS SEGMENT streams future horizon segments up to ~2 km ahead (offset m).
+    # Track functional_road_class by distance so a distant expressway segment (e.g. offset=1248 m, FRC=1)
+    # does not mark the car's current surface road as controlled-access and purge upcoming speed bumps.
+    road_class = segment["functional_road_class"]
+    offset = segment["offset"]
+    horizon = getattr(self, "vehicleNaviSegmentRoadHorizon", None)
+    if horizon is None:
+      horizon = []
+      self.vehicleNaviSegmentRoadHorizon = horizon
+    if reset:
+      self.vehicleNaviSegmentRoadHorizon = [(self.totalDistance, road_class)] if road_class != 7 else []
+      self.vehicleNaviRoadClass = road_class if road_class != 7 else 7
+      return
+    if path_changed:
+      self.vehicleNaviSegmentRoadHorizon = []
+      self.vehicleNaviRoadClass = 7
+      horizon = self.vehicleNaviSegmentRoadHorizon
+    if road_class == 7 or offset == VEHICLE_NAVI_POSITION_INVALID_OFFSET:
+      return
+    start_distance = self.totalDistance + max(0.0, float(offset))
+    cover = None
+    for entry in horizon:
+      if entry[0] <= self.totalDistance:
+        cover = entry
+    new_horizon = [entry for entry in horizon if abs(entry[0] - start_distance) >= 15.0]
+    if cover is not None and cover[0] < start_distance and cover not in new_horizon:
+      new_horizon.append(cover)
+    new_horizon.append((start_distance, road_class))
+    new_horizon.sort(key=lambda entry: entry[0])
+    behind = [i for i, entry in enumerate(new_horizon) if entry[0] <= self.totalDistance]
+    if len(behind) > 1:
+      new_horizon = new_horizon[behind[-1]:]
+    if len(new_horizon) > 32:
+      new_horizon = new_horizon[:32]
+    self.vehicleNaviSegmentRoadHorizon = new_horizon
+
+  def _sync_vehicle_navi_segment_road_class(self):
+    horizon = getattr(self, "vehicleNaviSegmentRoadHorizon", None)
+    if not horizon:
+      return
+    behind = [i for i, entry in enumerate(horizon) if entry[0] <= self.totalDistance]
+    if not behind:
+      return
+    if len(behind) > 1:
+      horizon[:] = horizon[behind[-1]:]
+    self.vehicleNaviRoadClass = horizon[0][1]
+
+  def _vehicle_navi_is_controlled_access_road(self):
+    link_class = int(self.hda_info_4a3.get("LinkClass", 0)) if self.hda_info_4a3 is not None else 0
+    return (link_class in VEHICLE_NAVI_CONTROLLED_ACCESS_LINK_CLASSES or
+            self.vehicleNaviRoadClass in VEHICLE_NAVI_CONTROLLED_ACCESS_ROAD_CLASSES)
+
+  @staticmethod
+  def _decode_canfd_profile_slot1(raw):
+    if not raw or len(raw) < 24:
+      return None
+    slot1 = raw[16:24]
+    if slot1 in (b"\xff" * 8, b"\x00" * 8):
+      return None
+    u = int.from_bytes(slot1, "little")
+    return {
+      "PROLONG_VALUE": u & 0xffffffff,
+      "PROLONG_OFFSET": (u >> 32) & 0x1fff,
+      "PROLONG_CYCLIC_COUNTER": (u >> 45) & 0x3,
+      "PROLONG_UPDATE": (u >> 47) & 0x1,
+      "PROLONG_PATH_INDEX": (u >> 48) & 0x3f,
+      "PROLONG_PROFILE_TYPE": (u >> 54) & 0x1f,
+    }
+
+  @staticmethod
+  def _decode_vehicle_navi_profile(values):
+    return {
+      "value": int(values.get("PROLONG_VALUE", 0xffffffff)),
+      "offset": int(values.get("PROLONG_OFFSET", 8191)),
+      "counter": int(values.get("PROLONG_CYCLIC_COUNTER", 0)),
+      "update": int(values.get("PROLONG_UPDATE", 0)),
+      "path_index": int(values.get("PROLONG_PATH_INDEX", 0)),
+      "profile_type": int(values.get("PROLONG_PROFILE_TYPE", 31)),
+    }
+
+  def _vehicle_navi_profile_on_active_path(self, profile):
+    path_index = profile["path_index"]
+    if path_index == 63:
+      return False
+    if self.vehicleNaviRoutePathIndex is not None:
+      return path_index in (0, self.vehicleNaviRoutePathIndex)
+    # On EV4/ccNC wrapped ADASIS (0x093), path_index=8 is the MPP mainline and
+    # path_index>=9 are off-ramp/side-road branch sub-paths.
+    if (self.canfd_ev4_navi or self.canfd_wrapped_navi) and path_index > 8:
+      return False
+    return True
+
+  def _vehicle_navi_profile_allowed(self, event_type, profile):
+    if not self.vehicleNaviCanControl:
+      return False
+
+    # Mode 1 accepts mainline/MPP profiles while rejecting off-path branch stubs
+    # (e.g. path_index=9 off-ramp cameras). Mode 2 route-gates bumps, and mode 3
+    # route-gates cameras and bumps to an active calculated route reported by the
+    # segment message (0x4B9; or 0x4B5 on the 0x4B5/0x4B8/0x4DE navi family).
+    route_required = (self.vehicleNaviCanControl == 3 or
+                      (self.vehicleNaviCanControl == 2 and event_type == "bump"))
+    if not route_required:
+      return self._vehicle_navi_profile_on_active_path(profile)
+    return (self.vehicleNaviRouteState == 1 and
+            profile["path_index"] == self.vehicleNaviRoutePathIndex)
+
+  @staticmethod
+  def _classify_vehicle_navi_profile(profile):
+    if profile["profile_type"] != 16:
+      return None
+
+    value = profile["value"]
+    if 0 < value <= 0x1ff:
+      kind = value & 0xf
+      speed_code = value >> 4
+      if kind == 7 and profile["offset"] == 0 and 1 < speed_code <= 31:
+        return "speed_limit_zone", (speed_code - 1) * 5, kind
+
+    if not 0 < profile["offset"] <= VEHICLE_NAVI_MAX_EVENT_DISTANCE:
+      return None
+    if value == 6:
+      return "bump", 0, 6
+    if value == 9:
+      return "school_zone", 30, 9
+
+    if not 0 < value <= 0x1ff:
+      return None
+    kind = value & 0xf
+    speed_code = value >> 4
+    if kind not in VEHICLE_NAVI_CAMERA_KINDS or not 1 < speed_code <= 31:
+      return None
+    return "camera", (speed_code - 1) * 5, kind
+
+  def _handle_vehicle_navi_profile(self, values, timestamp, ret, speed_limit_cam, on_controlled_access_road,
+                                   hda_fresh=False, now_ns=0):
+    profile = self._decode_vehicle_navi_profile(values)
+    if (not self.canfd_wrapped_navi and profile["profile_type"] == 16 and
+        timestamp > self.vehicleNaviRouteResetTimestamp and
+        self._vehicle_navi_profile_on_active_path(profile)):
+      self.speedcam_policy.add_preview(profile["value"], profile["offset"], self.totalDistance)
+    event = self._classify_vehicle_navi_profile(profile)
+    if event is not None and timestamp > self.vehicleNaviRouteResetTimestamp:
+      if event[0] == "speed_limit_zone":
+        if self.vehicleNaviZoneControlSupported:
+          # 0x4B5/0x4DE 계열의 종류7은 구간단속이 아니라 일반 제한속도 변경 알림이라 구간
+          # 래치에 쓰지 않는다. 구간 판정에는 유효한 0x4DE POSITION이 필요하다.
+          # 아래 스쿨존(30) 판정은 그대로 둔다.
+          if not self._is_alt_legacy_navi_arch() and self._vehicle_navi_profile_allowed("camera", profile) and event[1] > 30:
+            # EV4 has no active 0x363 range average or persistent 0x364 warning;
+            # a 0x380 section alert at this same limit confirms kind-7 instead.
+            # When live 0x364 is streaming, also require confirmed start-gate passage
+            # (or an already entered 0x094 section) so non-section caution alerts and
+            # mid-section merges cannot falsely latch section enforcement.
+            status_confirmed = getattr(self, "ev4NaviStatus", None) == (event[1], EV4_NAVI_SECTION_ALERT)
+            if status_confirmed and self.canfd_ev4_navi and hda_fresh:
+              ev4_sec = getattr(self, "ev4Section", None)
+              ev4_entered = (ev4_sec is not None and ev4_sec.get("entered") and
+                             abs(ev4_sec["speed"] - event[1]) < 1.0)
+              start_cam_passed = (not getattr(self, "vehicleNaviCamWarnActive", False) and
+                                  self._vehicle_navi_start_cam_passed_recently(event[1], now_ns))
+              if not (ev4_entered or start_cam_passed) or self._vehicle_navi_recent_merge_without_start_cam(event[1], now_ns):
+                status_confirmed = False
+            if status_confirmed or not (getattr(self, "vehicleNaviSpeedZoneUsesNaviStatus", False) and
+                                        self.vehicleNaviSpeedZoneSpeed == event[1]):
+              self.vehicleNaviSpeedZoneUsesNaviStatus = status_confirmed
+              self.vehicleNaviSpeedZoneLostNanos = None
+            self.vehicleNaviSpeedZoneActive = True
+            self.vehicleNaviSpeedZoneSpeed = event[1]
+          if self.vehicleNaviSchoolZoneControl:
+            # 0x77 describes a generic 30 km/h zone and also appears outside
+            # school zones. Only use it for the school cap while 0x4A3
+            # independently confirms an active 30 km/h camera/zone, or EV4
+            # A-CAN 0x380 confirms 30 km/h.
+            map_confirmed = speed_limit_cam and ret.speedLimit == 30
+            ev4_status = getattr(self, "ev4NaviStatus", None)
+            status_confirmed = ev4_status is not None and ev4_status[0] == 30
+            if event[1] == 30 and (map_confirmed or status_confirmed) and not on_controlled_access_road:
+              self.vehicleNaviSchoolZoneActive = True
+              self.vehicleNaviSchoolZoneStartDistance = self.totalDistance
+              self.vehicleNaviSchoolZoneUsesCameraStatus = map_confirmed
+              self.vehicleNaviSchoolZoneUsesNaviStatus = not map_confirmed
+              self.vehicleNaviSchoolZoneLostNanos = None
+            else:
+              self._clear_vehicle_navi_school_zone()
+      elif event[0] == "school_zone":
+        if (self._is_alt_legacy_navi_arch() and self.vehicleNaviSchoolZoneControl and
+            not on_controlled_access_road and self._vehicle_navi_profile_allowed(event[0], profile)):
+          self._add_vehicle_navi_event(*event, profile["offset"])
+      elif (event[0] == "bump" and self.canfd_ev4_navi and on_controlled_access_road and hda_fresh and
+            self.vehicleNaviCanControl and self.vehicleNaviRouteState == 1 and
+            profile["path_index"] not in (0, 63) and profile["path_index"] == self.vehicleNaviRoutePathIndex):
+        self._defer_ev4_speed_bump(profile["path_index"], profile["offset"], timestamp)
+      elif self._vehicle_navi_profile_allowed(event[0], profile) and (not on_controlled_access_road or
+                                                                      (event[0] != "bump" and not (event[0] == "camera" and event[1] == 30))):
+        self._add_vehicle_navi_event(*event, profile["offset"])
+        if (self.canfd_ev4_navi and event[0] == "camera" and event[2] == 0 and
+            getattr(self, "ev4Section", None) is not None and event[1] == self.ev4Section["speed"]):
+          target = self.totalDistance + profile["offset"]
+          if (target > self.ev4Section["start"] + EV4_SECTION_MIN_LENGTH_FOR_END_SNAP and
+              abs(target - self.ev4Section["end"]) <= EV4_SECTION_END_SNAP_MARGIN):
+            self.ev4Section["end"] = target
+            self.ev4Section["end_snapped"] = True
+
+  def _defer_ev4_speed_bump(self, path, offset, timestamp):
+    target = self.totalDistance + offset
+    self.ev4DeferredBumps = [bump for bump in self.ev4DeferredBumps
+                            if bump[0] != path or abs(bump[1] - target) >= 20]
+    self.ev4DeferredBumps.append((path, target, timestamp))
+    self.ev4DeferredBumps.sort(key=lambda bump: bump[1])
+    self.ev4DeferredBumps = self.ev4DeferredBumps[:VEHICLE_NAVI_MAX_EVENTS]
+
+  def _update_ev4_deferred_bumps(self, ret, now_ns, hda_fresh, on_controlled_access_road):
+    path = self.vehicleNaviRoutePathIndex
+    route_age = now_ns - self.vehicleNaviSegmentTimestamp
+    active_route = (self.vehicleNaviCanControl and self.vehicleNaviRouteState == 1 and path not in (None, 0, 63) and
+                    self.vehicleNaviSegmentTimestamp > 0 and 0 <= route_age <= EV4_DEFERRED_BUMP_ROUTE_TIMEOUT_NS)
+    if not active_route:
+      self.ev4DeferredBumps = []
+    surface = hda_fresh and not on_controlled_access_road and self.vehicleNaviRoadClass in (3, 4, 5, 6)
+    # Keep restored bumps bound to the route and current road class. The ordinary
+    # queue still handles target distance and driver cancellation.
+    # If a maneuver lies before the bump, wait until the car has committed to
+    # that maneuver. A reused path index alone cannot resolve a pending fork.
+    turn_info = getattr(ret, "vehicleNaviTurnInfo", -1)
+    turn_distance = getattr(ret, "vehicleNaviTurnDistance", 0.0)
+    approach_limit = EV4_DEFERRED_BUMP_APPROACH_M
+    if turn_info in VEHICLE_NAVI_ROUTE_EXIT_TURN_INFOS:
+      approach_limit = min(approach_limit, turn_distance - EV4_DEFERRED_BUMP_TURN_MARGIN_M)
+    self.vehicleNaviEvents = [event for event in self.vehicleNaviEvents
+                              if "deferred_path" not in event or
+                              (active_route and surface and event["deferred_path"] == path and
+                               event["target"] - self.totalDistance <= approach_limit)]
+    waiting = []
+    for bump in self.ev4DeferredBumps:
+      source_path, target, timestamp = bump
+      remaining = target - self.totalDistance
+      if source_path != path or remaining <= 0 or not 0 <= now_ns - timestamp <= EV4_DEFERRED_BUMP_TIMEOUT_NS:
+        continue
+      if surface and remaining <= approach_limit:
+        # A new direct report, including a cancelled event, takes precedence.
+        if any(event["type"] == "bump" and abs(event["target"] - target) < 20 for event in self.vehicleNaviEvents):
+          continue
+        if len(self.vehicleNaviEvents) < VEHICLE_NAVI_MAX_EVENTS:
+          self._add_vehicle_navi_event("bump", 0, 6, remaining, deferred_path=path)
+          continue
+      waiting.append(bump)
+    self.ev4DeferredBumps = waiting
+
+  def _add_vehicle_navi_event(self, event_type, speed, kind, offset, *, deferred_path=None):
+    target = self.totalDistance + offset
+    for event in self.vehicleNaviEvents:
+      if event["type"] == event_type and event["speed"] == speed and event["kind"] == kind and abs(event["target"] - target) < 20:
+        if deferred_path is None:
+          event.pop("deferred_path", None)
+        event["target"] = target
+        if event_type == "bump":
+          prev_min = event.get("min_offset", offset)
+          if offset < prev_min - VEHICLE_NAVI_GV80_BUMP_RECONFIRM_DELTA:
+            event["reconfirmed"] = True
+          event["min_offset"] = min(prev_min, offset)
+        return
+
+    new_event = {"type": event_type, "speed": speed, "kind": kind, "target": target}
+    if event_type == "bump":
+      new_event["min_offset"] = offset
+      if deferred_path is not None:
+        new_event["deferred_path"] = deferred_path
+    self.vehicleNaviEvents.append(new_event)
+    self.vehicleNaviEvents.sort(key=lambda event: event["target"])
+    self.vehicleNaviEvents = self.vehicleNaviEvents[:VEHICLE_NAVI_MAX_EVENTS]
+
+  def _update_vehicle_navi_events(self, cp, ret, speed_limit_cam, cp_alt=None):
+    camera_active = self._update_vehicle_navi_events_and_speed(cp, ret, speed_limit_cam, cp_alt)
+    # Geometry-derived turns are an ATC input only. Publish after existing
+    # section/bump/ramp decisions, which require their original explicit TBT.
+    turn_receiver = getattr(self, 'navi_turn', None)
+    if turn_receiver is not None:
+      link_class, _, hda_fresh = self._vehicle_navi_hda_state(cp)
+      turn = turn_receiver.update(cp, self.totalDistance, hda_fresh=hda_fresh, link_class=link_class,
+                                  tbt_present=ret.vehicleNaviTurnSource == 1)
+      if ret.vehicleNaviTurnSource == 0:
+        ret.vehicleNaviTurnSource = 2
+        if turn is not None:
+          ret.vehicleNaviTurnInfo, ret.vehicleNaviTurnDistance = turn
+    return camera_active
+
+  def _update_vehicle_navi_events_and_speed(self, cp, ret, speed_limit_cam, cp_alt=None):
+    ret.speedBumpDistance = 0.0
+    ret.schoolZoneActive = False
+    ret.vehicleNaviActive = False
+    ret.vehicleNaviSectionActive = False
+    ret.vehicleNaviSpeed = 0.0
+    if hasattr(ret, "steeringAngleDeg"):
+      if not hasattr(self, "vehicleNaviGv80SteerHistory"):
+        self.vehicleNaviGv80SteerHistory = deque(maxlen=VEHICLE_NAVI_GV80_RESET_STEER_WINDOW_FRAMES)
+      self.vehicleNaviGv80SteerHistory.append(abs(float(ret.steeringAngleDeg)))
+    ret.vehicleNaviCurveDistance = 0.0
+    ret.vehicleNaviCurveSpeed = 0.0
+    ret.vehicleNaviCurveCurvature = 0.0
+    ret.vehicleNaviCurveRouteActive = self.vehicleNaviCurveRouteActive
+    ret.vehicleNaviCurveRouteState = self.vehicleNaviCurveRouteState
+    ret.vehicleNaviCurveTargetSpeed = 0.0
+    ret.vehicleNaviCurveIsRamp = False
+    ret.vehicleNaviCurveRoadAllowed = False
+    ret.vehicleNaviJunctionType = 0
+    ret.vehicleNaviJunctionSide = 0
+    ret.vehicleNaviJunctionDistance = 0.0
+    ret.vehicleNaviJunctionLane = 0
+    ret.vehicleNaviFrwInfo = 0
+    ret.vehicleNaviTurnInfo = -1
+    ret.vehicleNaviTurnDistance = 0.0
+    ret.vehicleNaviTurnNextDistance = 0.0
+    ret.vehicleNaviTurnDisplayType = 0
+    ret.vehicleNaviTurnSource = 0
+    now_ns = getattr(cp, "_last_update_nanos", 0)
+    link_class, frw_info, hda_fresh = self._vehicle_navi_hda_state(cp)
+    hda_map_cam = hda_fresh and self.hda_info_4a3 is not None and int(self.hda_info_4a3.get("MapSource", 0)) == 2
+    raw_hda_spd = int(self.hda_info_4a3.get("SPEED_LIMIT", 0)) if (hda_fresh and self.hda_info_4a3 is not None) else 0
+    hda_spd_kph = raw_hda_spd * (1.0 if self.is_metric else CV.MPH_TO_KPH) if 0 < raw_hda_spd < 255 else 0.0
+    cam_warn_speed = float(getattr(ret, "speedLimit", 0.0)) if getattr(ret, "speedLimit", 0.0) > 0 else hda_spd_kph
+    self._update_vehicle_navi_merge_and_cam_state(link_class, hda_fresh, bool(speed_limit_cam) or hda_map_cam, cam_warn_speed, now_ns)
+    if self.canfd_wrapped_navi:
+      self._update_pv5_navi_section(cp, cp_alt)
+    self._update_ev4_navi_status(cp, cp_alt)
+    profile_timestamp = self._vehicle_navi_message_timestamp(cp, self.navi_profile_msg)
+    profile_4b8_timestamp = 0
+    if len(cp.dat.get(0x4b8, b"")) == 8:
+      # The address alone is insufficient: other CAN-FD payload sizes must
+      # not be decoded as this legacy profile, on any vehicle model.
+      profile_4b8_timestamp = self._vehicle_navi_message_timestamp(cp, LEGACY_NAVI_PROFILE_4B8_MSG)
+      profile_timestamp = max(profile_timestamp, profile_4b8_timestamp)
+    hda_timestamp = self._vehicle_navi_message_timestamp(cp, self.hda_info_msg) if (self.canfd_wrapped_navi or self.canfd_ev4_navi) else 0
+    self.vehicleNaviAvailable = self.vehicleNaviAvailable or profile_timestamp > 0 or hda_timestamp > 0 or self.vehicleNaviSpeedZoneActive
+    ret.vehicleNaviAvailable = self.vehicleNaviAvailable
+    self.vehicleNaviCameraTarget = None
+
+    # Track the current warning independently of future 0x4BE previews. A new
+    # warning must not inherit a distant preview's virtual-distance origin.
+    camera_status_speed = ret.speedLimit if speed_limit_cam else 0
+    if camera_status_speed != self.vehicleNaviCameraStatusSpeed:
+      self.vehicleNaviCameraStatusTarget = (self.totalDistance + camera_status_speed * self._vehicle_navi_camera_status_lead_time()
+                                            if camera_status_speed > 0 else None)
+      self.vehicleNaviCameraStatusSpeed = camera_status_speed
+
+    # 0x4B4 / 0x363 is periodic while the stock navigation is running. Its range
+    # average speed is zero outside a section-camera zone and valid inside it.
+    # EV4/PV5 firmware currently reports 0 (or 510 at cold boot) on 0x363; when
+    # a valid range average is present it takes precedence, and zero never clears
+    # the 0x094/0x380 fallback unless position itself activated the section.
+    position_timestamp = self._vehicle_navi_message_timestamp(cp, getattr(self, "navi_position_msg", "NEW_MSG_4B4"))
+    position_seen = position_timestamp > 0
+    position_age = getattr(cp, "_last_update_nanos", position_timestamp) - position_timestamp
+    position_recent = position_seen and 0 <= position_age <= VEHICLE_NAVI_POSITION_TIMEOUT_NS
+    range_avg_speed = (int(self.navi_position_4b4.get("POS_RANGE_AVG_SPEED", 0))
+                       if position_recent and self.navi_position_4b4 is not None else 0)
+    range_section_active = 0 < range_avg_speed <= VEHICLE_NAVI_RANGE_AVG_MAX_SPEED
+
+    if self.navi_segment_4b9 is not None:
+      timestamp = self._vehicle_navi_message_timestamp(cp, self.navi_segment_msg)
+      # Both legacy 0x4B9 and wrapped 0x099 send all-FF padding after sparse
+      # route updates. It neither invalidates the route nor renews its timeout.
+      empty_segment = all(
+        int(self.navi_segment_4b9.get(f"BYTE_{i + 1}", 0)) == 0xff for i in range(8))
+      if timestamp > 0 and not empty_segment:
+        self.vehicleNaviSegment4b9Seen = True
+      if timestamp > self.vehicleNaviSegmentTimestamp and not empty_segment:
+        self.vehicleNaviSegmentTimestamp = timestamp
+        segment = self._decode_vehicle_navi_segment(self.navi_segment_4b9)
+        if self._vehicle_navi_curve_timestamp(cp, self.navi_segment_msg):
+          self._apply_vehicle_navi_curve_segment(segment, timestamp)
+        previous_route_state = self.vehicleNaviRouteState
+        previous_path_index = self.vehicleNaviRoutePathIndex
+        self.vehicleNaviRouteState = segment["calculated_route"]
+        self.vehicleNaviRoutePathIndex = (segment["path_index"]
+                                          if segment["calculated_route"] in (0, 1) else None)
+        path_changed = (previous_path_index is not None and
+                        self.vehicleNaviRoutePathIndex is not None and
+                        previous_path_index != self.vehicleNaviRoutePathIndex)
+        self._update_vehicle_navi_segment_road_horizon(
+          segment,
+          reset=(segment["calculated_route"] == 2),
+          path_changed=path_changed,
+        )
+        if segment["calculated_route"] == 2:
+          self.vehicleNaviRouteResetTimestamp = timestamp
+          self._clear_vehicle_navi_events(keep_entered_section=True)
+          self._clear_vehicle_navi_speed_zone()
+          self._clear_vehicle_navi_school_zone()
+        elif (self.vehicleNaviCanControl >= 2 and
+              (segment["calculated_route"] != 1 or
+               (previous_route_state == 1 and previous_path_index != segment["path_index"]))):
+          self._clear_vehicle_navi_route_filtered_events()
+
+    position_4de_recent_valid = False
+    range_section_active_4de = False
+    if (not self.canfd_wrapped_navi and not self.canfd_ev4_navi and
+        len(cp.dat.get(0x4DE, b"")) == 8 and self.navi_position_4de is not None):
+      position_4de_timestamp = self._vehicle_navi_message_timestamp(cp, LEGACY_NAVI_POSITION_4DE_MSG)
+      if position_4de_timestamp > 0:
+        off_4de = int(self.navi_position_4de.get("POS_OFFSET", VEHICLE_NAVI_POSITION_INVALID_OFFSET))
+        path_4de = int(self.navi_position_4de.get("POS_PATH_INDEX", 0))
+        avg_4de = int(self.navi_position_4de.get("POS_RANGE_AVG_SPEED", VEHICLE_NAVI_POSITION_INVALID_AVG_SPEED))
+        frame_valid_4de = (off_4de != VEHICLE_NAVI_POSITION_INVALID_OFFSET and
+                           path_4de not in (0, 63) and
+                           avg_4de != VEHICLE_NAVI_POSITION_INVALID_AVG_SPEED)
+        frame_sentinel_4de = (off_4de == VEHICLE_NAVI_POSITION_INVALID_OFFSET and
+                              path_4de == 0 and
+                              avg_4de == VEHICLE_NAVI_POSITION_INVALID_AVG_SPEED)
+        if (frame_valid_4de or frame_sentinel_4de) and not self.vehicleNaviSegment4b9Seen:
+          self.vehicleNaviPosition4deSeen = True
+        age_4de = getattr(cp, "_last_update_nanos", position_4de_timestamp) - position_4de_timestamp
+        if frame_valid_4de and 0 <= age_4de <= VEHICLE_NAVI_POSITION_TIMEOUT_NS:
+          position_4de_recent_valid = True
+          range_section_active_4de = 0 < avg_4de < VEHICLE_NAVI_POSITION_INVALID_AVG_SPEED
+
+    if (not self.canfd_wrapped_navi and not self.canfd_ev4_navi and
+        not self.vehicleNaviSegment4b9Seen and self.navi_segment_4b5 is not None and
+        (len(cp.dat.get(0x4B5, b"")) == 8 or self.vehicleNaviSegment4b5Seen)):
+      # 0x4B9가 아니라 0x4B5로 세그먼트를 내보내는 순정내비(예: GV80): 0x4B9 기반
+      # 리셋이 걸리지 않으므로 0x4B5의 안내 활성 비트 전이와 스트림 중단으로
+      # calculated_route == 2와 같은 리셋 절차를 구동한다.
+      timestamp_4b5 = (self._vehicle_navi_message_timestamp(cp, LEGACY_NAVI_SEGMENT_4B5_MSG)
+                       if len(cp.dat.get(0x4B5, b"")) == 8 else 0)
+      if timestamp_4b5 > self.vehicleNaviSegment4b5Timestamp:
+        self.vehicleNaviSegment4b5Timestamp = timestamp_4b5
+        segment_4b5 = self._decode_vehicle_navi_segment(self.navi_segment_4b5)
+        road_class_4b5 = int(self.navi_segment_4b5.get("BYTE_5", 0)) & 0x7
+        if (segment_4b5["path_index"] not in (0, 63) and
+            segment_4b5["offset"] != VEHICLE_NAVI_POSITION_INVALID_OFFSET and
+            road_class_4b5 != 7):
+          self.vehicleNaviSegment4b5Seen = True
+        if (self.vehicleNaviSegment4b5Seen and segment_4b5["path_index"] not in (0, 63) and
+            segment_4b5["offset"] != VEHICLE_NAVI_POSITION_INVALID_OFFSET and road_class_4b5 != 7):
+          # 호라이즌 보조 갱신: BYTE_5 하위 3비트가 도로등급이고 자기 필드 offset이
+          # 구간 시작 거리다. 안내 ON/OFF와 무관하게 같은 값이 오므로(전수 실측)
+          # 안내 비트와 따로 반영한다.
+          self._gv80_update_road_horizon(self.totalDistance + segment_4b5["offset"], road_class_4b5)
+          guidance_active = bool(int(self.navi_segment_4b5.get("BYTE_5", 0)) & VEHICLE_NAVI_SEGMENT_4B5_ACTIVE_MASK)
+          self._apply_vehicle_navi_curve_segment(
+            {"calculated_route": 1 if guidance_active else 0, "path_index": segment_4b5["path_index"]},
+            timestamp_4b5,
+          )
+          # 0x4B5 also carries STUB diverge (0x49) / merge (0x01) branch type in byte 3 and turn angle in byte 5.
+          dat_4b5 = cp.dat.get(0x4B5, b"")
+          if len(dat_4b5) == 8 and timestamp_4b5 > self.vehicleNaviRouteResetTimestamp:
+            raw_4b5 = int.from_bytes(dat_4b5, "little")
+            stub_4b5 = self._decode_vehicle_navi_stub({
+              "STUB_OFFSET": raw_4b5 & 0x1fff,
+              "STUB_PATH_INDEX": (raw_4b5 >> 13) & 0x3f,
+              "STUB_BRANCH_TYPE": dat_4b5[3],
+              "STUB_TURN_ANGLE": int.from_bytes(dat_4b5[5:6], "little", signed=True) * 1.40625,
+            })
+            if stub_4b5 is not None and (self.vehicleNaviCurvePathIndex is None or stub_4b5["path_index"] == self.vehicleNaviCurvePathIndex):
+              self._add_vehicle_navi_junction(stub_4b5)
+          if guidance_active:
+            self.vehicleNaviSegmentTimestamp = timestamp_4b5
+            previous_route_state = self.vehicleNaviRouteState
+            previous_path_index = self.vehicleNaviRoutePathIndex
+            self.vehicleNaviRouteState = 1
+            # 경로 번호도 0x4B5 자기 필드(bits 13|6)에서 채운다.
+            self.vehicleNaviRoutePathIndex = segment_4b5["path_index"]
+            self.vehicleNaviSegment4b5Active = True
+            if (self.vehicleNaviCanControl >= 2 and previous_route_state == 1 and
+                previous_path_index != self.vehicleNaviRoutePathIndex):
+              self._clear_vehicle_navi_route_filtered_events()
+          else:
+            if self.vehicleNaviSegment4b5Active:
+              self.vehicleNaviRouteResetTimestamp = timestamp_4b5
+              self.vehicleNaviRouteState = 2
+              self.vehicleNaviRoutePathIndex = None
+              self._clear_vehicle_navi_events()
+              self._clear_vehicle_navi_curves()
+              self._clear_vehicle_navi_speed_zone()
+              self._clear_vehicle_navi_school_zone()
+            self.vehicleNaviSegment4b5Active = False
+      elif (self.vehicleNaviSegment4b5Active and
+            getattr(cp, "_last_update_nanos", 0) - self.vehicleNaviSegmentTimestamp > VEHICLE_NAVI_SEGMENT_4B5_TIMEOUT_NS):
+        # 안내가 끝나면 0x4B5 자체가 끊기는 경우: 스트림 중단도 경로 종료로 본다.
+        self.vehicleNaviRouteResetTimestamp = getattr(cp, "_last_update_nanos", 0)
+        self.vehicleNaviRouteState = 2
+        self.vehicleNaviRoutePathIndex = None
+        self.vehicleNaviSegment4b5Active = False
+        self._clear_vehicle_navi_events()
+        self._clear_vehicle_navi_curves()
+        self._clear_vehicle_navi_speed_zone()
+        self._clear_vehicle_navi_school_zone()
+
+    alt_navi_arch = self._is_alt_legacy_navi_arch()
+    if alt_navi_arch:
+      # 0x4B5/0x4DE 계열에서는 0x4B4 bits 21|9 자리가 구간 평균속도가 아니라 도로등급
+      # 바이트와 겹쳐 4~460이 상시 나온다(278구간 전수 실측). 그대로 쓰면 시내에서도
+      # 가짜 구간 래치가 걸리므로 구간 판정에는 쓰지 않고 호라이즌(현재 도로등급) 추적만 쓴다.
+      range_section_active = False
+      position_dat = cp.dat.get(0x4B4, b"")
+      if len(position_dat) == 8 and position_timestamp > self.vehicleNaviGv80HorizonTimestamp:
+        self.vehicleNaviGv80HorizonTimestamp = position_timestamp
+        raw_4b4 = int.from_bytes(position_dat, "little")
+        path_index_4b4 = (raw_4b4 >> 13) & 0x3f
+        road_class_4b4 = position_dat[3] & 0x7
+        if path_index_4b4 == 0:
+          # 호라이즌 리셋(교차로 회전·경로 재설정·재동기화): 호라이즌은 현재 지점으로
+          # 초기화하고, 방지턱 큐 정리는 직전 3초 조향각과 진입 도로등급으로 판정한다.
+          self.vehicleNaviRoadHorizon = ([(self.totalDistance, road_class_4b4)]
+                                         if road_class_4b4 > 0 else [])
+          self._gv80_prune_bumps_on_reset(road_class_4b4)
+          self.vehicleNaviRouteResetTimestamp = position_timestamp
+          self._clear_vehicle_navi_curves()
+        elif path_index_4b4 == 8:
+          self._gv80_update_road_horizon(self.totalDistance + (raw_4b4 & 0x1fff), road_class_4b4)
+          if self.vehicleNaviCurveRouteState not in (0, 1):
+            self._apply_vehicle_navi_curve_segment({"calculated_route": 0, "path_index": 8}, position_timestamp)
+
+    if self.canfd_wrapped_navi and self.navi_curve_segment_099 is not None and CANFD_NAVI_SEGMENT_MSG in cp.ts_nanos:
+      timestamp = self._vehicle_navi_curve_timestamp(cp, CANFD_NAVI_SEGMENT_MSG)
+      if timestamp > self.vehicleNaviCurveSegmentTimestamp and not all(int(self.navi_curve_segment_099.get(f"BYTE_{i + 1}", 0)) == 0xff for i in range(8)):
+        self.vehicleNaviCurveSegmentTimestamp = timestamp
+        curve_segment = self._decode_vehicle_navi_segment(self.navi_curve_segment_099)
+        self._apply_vehicle_navi_curve_segment(curve_segment, timestamp)
+
+    route_age = getattr(cp, "_last_update_nanos", max(profile_timestamp, self.vehicleNaviSegmentTimestamp)) - self.vehicleNaviSegmentTimestamp
+    # 0x4B5 경로 상태 만료는 위 블록이 안내 비트 전이와 600초 스트림 백스톱으로 관리한다.
+    route_owned_by_4b5 = alt_navi_arch and self.vehicleNaviSegment4b5Active
+    if (self.vehicleNaviCanControl >= 2 and self.vehicleNaviRouteState == 1 and
+        not route_owned_by_4b5 and
+        (route_age < 0 or route_age > VEHICLE_NAVI_ROUTE_TIMEOUT_NS)):
+      self.vehicleNaviRouteState = 0
+      self.vehicleNaviRoutePathIndex = None
+      self._clear_vehicle_navi_route_filtered_events()
+
+    curve_route_age = getattr(cp, "_last_update_nanos", 0) - self.vehicleNaviCurveSegmentTimestamp
+    curve_route_timeout = VEHICLE_NAVI_SEGMENT_4B5_TIMEOUT_NS if alt_navi_arch else VEHICLE_NAVI_CURVE_SEGMENT_TIMEOUT_NS
+    if self.vehicleNaviCurveRouteState in (0, 1) and not 0 <= curve_route_age <= curve_route_timeout:
+      self.vehicleNaviCurveRouteState = 3
+      self.vehicleNaviCurveRouteActive = False
+      self.vehicleNaviCurvePathIndex = None
+      self._clear_vehicle_navi_curves()
+
+    self._consume_vehicle_navi_proshort(cp)
+    self._consume_vehicle_navi_ramp_and_stub(cp)
+    tbt_pending = self._update_vehicle_navi_tbt(cp, ret, link_class)
+    self._update_vehicle_navi_curve_output(ret, link_class, frw_info, hda_fresh, now_ns=now_ns, tbt_pending=tbt_pending)
+    self._update_vehicle_navi_junction_output(ret, link_class, frw_info, hda_fresh)
+
+    self._sync_vehicle_navi_segment_road_class()
+    segment_age = now_ns - self.vehicleNaviSegmentTimestamp
+    ret.vehicleNaviControlledAccessRoad = hda_fresh and (
+      link_class == 1 or
+      (position_recent and self.vehicleNaviSegmentTimestamp > 0
+       and 0 <= segment_age <= VEHICLE_NAVI_HDA_TIMEOUT_NS
+       and self.vehicleNaviRouteState in (0, 1) and self.navi_segment_4b9 is not None
+       and self.vehicleNaviRoadClass in VEHICLE_NAVI_CONTROLLED_ACCESS_ROAD_CLASSES)
+    )
+    on_controlled_access_road = self._vehicle_navi_is_controlled_access_road()
+    if on_controlled_access_road:
+      self._clear_vehicle_navi_school_zone()
+    if not (self.vehicleNaviCanControl or self.vehicleNaviSchoolZoneControl):
+      if self.canfd_ev4_navi:
+        self._log_ev4_section_control(now_ns, 0.0)
+      return False
+
+    # Both addresses use the same policy. Consume each new profile once and
+    # in timestamp order so an older alternate cannot overwrite a newer zone.
+    profiles = (
+      (self._vehicle_navi_message_timestamp(cp, self.navi_profile_msg), self.navi_profile_4be, "vehicleNaviProfileTimestamp"),
+      (profile_4b8_timestamp, self.navi_profile_4b8, "vehicleNaviProfile4b8Timestamp"),
+    )
+    for timestamp, values, timestamp_attr in sorted(profiles, key=lambda profile: profile[0]):
+      if values is not None and timestamp > getattr(self, timestamp_attr):
+        setattr(self, timestamp_attr, timestamp)
+        self._handle_vehicle_navi_profile(values, timestamp, ret, speed_limit_cam, on_controlled_access_road,
+                                          hda_fresh=hda_fresh, now_ns=now_ns)
+        if timestamp_attr == "vehicleNaviProfileTimestamp" and self.navi_profile_msg == CANFD_NAVI_PROFILE_MSG:
+          slot1 = self._decode_canfd_profile_slot1(getattr(cp, "dat", {}).get(0x93, b""))
+          if slot1 is not None:
+            self._handle_vehicle_navi_profile(slot1, timestamp, ret, speed_limit_cam, on_controlled_access_road,
+                                              hda_fresh=hda_fresh, now_ns=now_ns)
+
+    ev4_in_section = self._update_ev4_navi_section(cp, ret, speed_limit_cam)
+
+    range_active_now = False
+    range_section_limit = 0.0
+    if alt_navi_arch and position_4de_recent_valid:
+      # 진짜 0x4DE POSITION 구간 신호가 살아 있는 동안은 이를 최우선으로 따르고,
+      # 종료(avg == 0) 판정도 0x4DE를 따른다.
+      if not range_section_active_4de or not self.vehicleNaviCanControl or 0 < ret.speedLimit <= 30:
+        self._clear_vehicle_navi_speed_zone()
+      elif 30 < ret.speedLimit < 255:
+        range_active_now = True
+        range_section_limit = ret.speedLimit
+        self.vehicleNaviSpeedZoneActive = True
+        self.vehicleNaviSpeedZoneSpeed = ret.speedLimit
+        self.vehicleNaviSpeedZoneUsesPosition = True
+    elif alt_navi_arch:
+      # A persistent camera warning alone does not establish a section.
+      # Missing, expired or sentinel POSITION must release the section latch.
+      self._clear_vehicle_navi_speed_zone()
+    elif position_seen:
+      if self.canfd_wrapped_navi or self.canfd_ev4_navi:
+        ev4_status = getattr(self, "ev4NaviStatus", None)
+        section_limit = (ret.speedLimit if 30 < ret.speedLimit < 255 else
+                         (ev4_status[0] if ev4_status is not None and 30 < ev4_status[0] < 255 else 0))
+        if range_section_active and self.vehicleNaviCanControl and section_limit > 30:
+          range_active_now = True
+          range_section_limit = section_limit
+          self.vehicleNaviSpeedZoneActive = True
+          self.vehicleNaviSpeedZoneSpeed = section_limit
+          self.vehicleNaviSpeedZoneUsesPosition = True
+          self.vehicleNaviSpeedZoneUsesNaviStatus = False
+          self.vehicleNaviSpeedZoneLostNanos = None
+        elif getattr(self, "vehicleNaviSpeedZoneUsesPosition", False):
+          self._clear_vehicle_navi_speed_zone()
+          if (getattr(self, "ev4Section", None) is not None and
+              (self.ev4Section.get("entered") or self.totalDistance >= self.ev4Section["start"] - 200.0)):
+            self._finish_ev4_navi_section()
+      else:
+        if not range_section_active or not self.vehicleNaviCanControl or 0 < ret.speedLimit <= 30:
+          self._clear_vehicle_navi_speed_zone()
+        elif 30 < ret.speedLimit < 255:
+          range_active_now = True
+          range_section_limit = ret.speedLimit
+          self.vehicleNaviSpeedZoneActive = True
+          self.vehicleNaviSpeedZoneSpeed = ret.speedLimit
+          self.vehicleNaviSpeedZoneUsesPosition = True
+
+    if range_active_now and not getattr(self, "vehicleNaviPrevRangeSectionActive", False):
+      if self._vehicle_navi_recent_merge_without_start_cam(range_section_limit, now_ns):
+        self.vehicleNaviSectionMergeIgnored = True
+      else:
+        self.vehicleNaviSectionMergeIgnored = False
+        self.vehicleNaviMergePending = False
+    elif not range_active_now and getattr(self, "vehicleNaviPrevRangeSectionActive", False):
+      self.vehicleNaviSectionMergeIgnored = False
+    self.vehicleNaviPrevRangeSectionActive = range_active_now
+
+    self.vehicleNaviEvents = [event for event in self.vehicleNaviEvents
+                              if event["target"] >= self.totalDistance - VEHICLE_NAVI_PASSED_EVENT_DISTANCE and
+                              (not on_controlled_access_road or
+                               (event["type"] != "bump" and not (event["type"] == "camera" and event["speed"] == 30)))]
+
+    if self.canfd_ev4_navi:
+      self._update_ev4_deferred_bumps(ret, now_ns, hda_fresh, on_controlled_access_road)
+
+    # Legacy 0x4BE offsets can point 30-40 m beyond the physical camera, so
+    # legacy 0x4A3 status ends its matching event. PV5 notification pulses
+    # cannot prove passage and must not retire a queued distance event.
+    # A same-speed profile beyond the
+    # warning's initial virtual endpoint (plus offset margin) is a future
+    # preview, not evidence of the current camera's distance. Keep this bound
+    # fixed in traveled-distance coordinates so later profiles cannot extend it.
+    status_event = self.vehicleNaviCameraStatusEvent
+    if self.canfd_wrapped_navi:
+      # Only a fresh, unchanged map warning authorizes the retained distance.
+      # The warning helper cancels old camera profiles on loss/change; the
+      # short notification pulse alone does not end that authorization.
+      if status_event is not None and not any(event is status_event for event in self.vehicleNaviEvents):
+        status_event = None
+      if status_event is None and speed_limit_cam:
+        matching_cameras = [event for event in self.vehicleNaviEvents
+                            if event["type"] == "camera" and event["speed"] == camera_status_speed and
+                            self.totalDistance < event["target"] <=
+                            (self.vehicleNaviCameraStatusTarget or self.totalDistance) + VEHICLE_NAVI_CAMERA_MATCH_MARGIN]
+        if matching_cameras:
+          status_event = matching_cameras[0]
+      self.vehicleNaviCameraStatusEvent = status_event
+    elif speed_limit_cam:
+      if status_event is not None and status_event["speed"] != camera_status_speed:
+        self.vehicleNaviEvents = [event for event in self.vehicleNaviEvents if event is not status_event]
+        status_event = None
+      if status_event is None:
+        matching_cameras = [event for event in self.vehicleNaviEvents
+                            if event["type"] == "camera" and event["speed"] == camera_status_speed and
+                            self.totalDistance - VEHICLE_NAVI_PASSED_EVENT_DISTANCE <= event["target"] <=
+                            (self.vehicleNaviCameraStatusTarget or self.totalDistance) + VEHICLE_NAVI_CAMERA_MATCH_MARGIN]
+        if matching_cameras:
+          status_event = matching_cameras[0]
+      self.vehicleNaviCameraStatusEvent = status_event
+    elif status_event is not None:
+      self.vehicleNaviEvents = [event for event in self.vehicleNaviEvents if event is not status_event]
+      self.vehicleNaviCameraStatusEvent = None
+
+    upcoming = [event for event in self.vehicleNaviEvents if event["target"] > self.totalDistance]
+
+    bumps = [event for event in upcoming if event["type"] == "bump"]
+    if alt_navi_arch and bumps:
+      # 0x4B5/0x4B8/0x4DE 계열 방지턱 게이팅: 생활·이면도로(등급 6)·스쿨존은 전 지점 허용,
+      # 등급 4·5(지방도·보조간선)는 비자동차전용·제한속도 60 미만·55 km/h 이하 비고속 주행에서 허용.
+      v_ego = float(getattr(ret, "vEgo", 0.0))
+      speed_limit = float(getattr(ret, "speedLimit", 0.0))
+      bumps = [event for event in bumps
+               if self._gv80_bump_event_allowed(event, v_ego, on_controlled_access_road, speed_limit)]
+    if bumps:
+      ret.speedBumpDistance = bumps[0]["target"] - self.totalDistance
+
+    position_authoritative = (position_seen and not (self.canfd_wrapped_navi or self.canfd_ev4_navi)) or position_4de_recent_valid
+    if self.vehicleNaviSpeedZoneActive and getattr(self, "vehicleNaviSpeedZoneUsesNaviStatus", False):
+      if self._ev4_navi_status_zone_ended(self.vehicleNaviSpeedZoneSpeed, "vehicleNaviSpeedZoneLostNanos", cp._last_update_nanos):
+        self._clear_vehicle_navi_speed_zone()
+    elif (self.vehicleNaviSpeedZoneActive and not self.canfd_wrapped_navi and
+          not getattr(self, "vehicleNaviSpeedZoneUsesPosition", False) and
+          (self.canfd_ev4_navi or (not position_authoritative and not speed_limit_cam))):
+      self._clear_vehicle_navi_speed_zone()
+
+    if self.vehicleNaviSchoolZoneActive:
+      camera_status_ended = (self.vehicleNaviSchoolZoneUsesCameraStatus and
+                             (not speed_limit_cam or ret.speedLimit != 30))
+      distance_expired = self.totalDistance - self.vehicleNaviSchoolZoneStartDistance >= VEHICLE_NAVI_SCHOOL_ZONE_MAX_DISTANCE
+      navi_status_ended = (getattr(self, "vehicleNaviSchoolZoneUsesNaviStatus", False) and
+                           self._ev4_navi_status_zone_ended(30, "vehicleNaviSchoolZoneLostNanos", cp._last_update_nanos))
+      if camera_status_ended or navi_status_ended or distance_expired:
+        self._clear_vehicle_navi_school_zone()
+
+    school_zone_pre_active = False
+    if alt_navi_arch and self.vehicleNaviSchoolZoneControl and not on_controlled_access_road:
+      school_zones = [event for event in upcoming if event["type"] == "school_zone"]
+      if school_zones and (school_zones[0]["target"] - self.totalDistance) <= VEHICLE_NAVI_SCHOOL_ZONE_PRE_DISTANCE:
+        school_zone_pre_active = True
+
+    if self.vehicleNaviSchoolZoneControl and (self.vehicleNaviSchoolZoneActive or school_zone_pre_active) and not on_controlled_access_road:
+      if self.canfd_ev4_navi:
+        self._log_ev4_section_control(now_ns, 0.0)
+      ret.schoolZoneActive = True
+      ret.speedLimit = 30
+      if self.vehicleNaviCanControl:
+        ret.vehicleNaviActive = True
+        ret.vehicleNaviSpeed = 30
+      return False
+
+    ev4_section_active = (ev4_in_section and not getattr(self, "vehicleNaviSpeedZoneUsesPosition", False) and
+                          getattr(self, "ev4Section", None) is not None)
+    any_section_active = self.vehicleNaviSpeedZoneActive or ev4_section_active
+    self.vehicleNaviSectionRouteExit = self._vehicle_navi_section_route_exits_early(ret)
+    section_ignored = ((not self.speedcamSectionAvgControl) or getattr(self, "vehicleNaviSectionMergeIgnored", False) or
+                       self.vehicleNaviSectionRouteExit)
+    section_control_enabled = self.vehicleNaviCanControl and any_section_active and not section_ignored
+    section_suppressed = self.vehicleNaviCanControl and any_section_active and section_ignored
+    if section_control_enabled:
+      ret.vehicleNaviActive = True
+      ret.vehicleNaviSectionActive = True
+      ret.vehicleNaviSpeed = self.ev4Section["speed"] if ev4_section_active else self.vehicleNaviSpeedZoneSpeed
+    if self.canfd_ev4_navi:
+      self._log_ev4_section_control(now_ns, ret.vehicleNaviSpeed if ret.vehicleNaviSectionActive else 0.0)
+
+    cameras = [event for event in upcoming if event["type"] == "camera"]
+    # PV5 previews have no current-route proof: never promote one to control
+    # without a fresh matching warning, including after the previous target.
+    # 0x4B5/0x4B8/0x4DE 계열도 같은 확인 게이트를 쓴다: 실물 카메라는 전수 0x4A3 경고가
+    # 동반됐고, 경고 없는 단독 예고는 전부 유령이었다 (2026-11-22~23 전수 검증).
+    if section_suppressed:
+      # 구간단속 평균제어 OFF 상태에서는 구간 내내 0x4A3 경고가 유지되더라도
+      # 진입 카메라 통과 후 가상거리(1.0m)로 묶지 않고, 전방에 현재 경고 속도와 일치하는
+      # 실제 카메라가 발견될 때만 제어한다 (옆길 다른 속도 유령 카메라 차단).
+      matched_cameras = [event for event in cameras if event["speed"] == camera_status_speed]
+      camera = matched_cameras[0] if (speed_limit_cam and matched_cameras) else None
+    elif self.canfd_wrapped_navi or alt_navi_arch:
+      camera = self.vehicleNaviCameraStatusEvent if speed_limit_cam else None
+    else:
+      camera = self.vehicleNaviCameraStatusEvent if speed_limit_cam else (cameras[0] if cameras else None)
+    if camera is not None:
+      self.vehicleNaviCameraTarget = camera["target"]
+      ret.speedLimit = camera["speed"]
+      ret.vehicleNaviActive = True
+      if ret.vehicleNaviSpeed <= 0:
+        ret.vehicleNaviSpeed = camera["speed"]
+
+    if bumps:
+      ret.vehicleNaviActive = True
+
+    return camera is not None
+
+  def update_speed_limit(self, ret, speed_limit_cam, distance_time_changed=None):
+    if distance_time_changed is None:
+      distance_time_changed = self._update_vehicle_speed_camera_params()
+    if self._vehicle_navi_is_controlled_access_road() and ret.speedLimit == 30:
+      speed_limit_cam = False
+    self.totalDistance += ret.vEgo * DT_CTRL
+    section_suppressed = (self.vehicleNaviCanControl and self.vehicleNaviSpeedZoneActive and
+                          (not self.speedcamSectionAvgControl or getattr(self, "vehicleNaviSectionMergeIgnored", False) or
+                           getattr(self, "vehicleNaviSectionRouteExit", False)))
+    if section_suppressed:
+      # 구간단속 설정 OFF 시 구간 내부에서는 전방 실물 카메라(target > totalDistance)에만 감속하고
+      # 통과 직후 즉시 0.0으로 해제한다 (0x4A3 상시 경고의 1.0m 가상거리 유지 차단).
+      if ret.speedLimit > 0 and speed_limit_cam and self.vehicleNaviCameraTarget is not None:
+        self.speedLimitDistance = self.vehicleNaviCameraTarget
+        ret.speedLimitDistance = max(0.0, self.speedLimitDistance - self.totalDistance)
+      else:
+        self.speedLimitDistance = self.totalDistance
+        ret.speedLimitDistance = 0.0
+      return
+    if ret.speedLimit > 0 and speed_limit_cam and self.vehicleNaviCanControl and self.vehicleNaviCameraTarget is not None:
+      self.speedLimitDistance = self.vehicleNaviCameraTarget
+      ret.speedLimitDistance = max(1.0 if self.vehicleNaviCameraStatusTarget is not None else 0.0,
+                                   self.speedLimitDistance - self.totalDistance)
+    elif ret.speedLimit > 0 and speed_limit_cam and self.vehicleNaviCameraStatusTarget is not None:
+      # No nearby matching profile: use the current warning's own fallback.
+      # Keep the cap at its endpoint until the warning ends; never restart a
+      # full virtual distance or attach a later, far-away same-speed camera.
+      self.speedLimitDistance = self.vehicleNaviCameraStatusTarget
+      ret.speedLimitDistance = max(1.0, self.speedLimitDistance - self.totalDistance)
+    elif ret.speedLimit > 0 and speed_limit_cam:
+      if distance_time_changed or self.speedLimitDistance <= self.totalDistance:
+        self.speedLimitDistance = self.totalDistance + ret.speedLimit * self.vehicleSpeedCameraDistanceTime
+      self.speedLimitDistance = max(self.totalDistance + 1, self.speedLimitDistance)
+      ret.speedLimitDistance = self.speedLimitDistance - self.totalDistance
+    else:
+      self.speedLimitDistance = self.totalDistance
+      ret.speedLimitDistance = 0.0
+
+  def _update_aprk(self, cp, cp_alt):
+    if not self.aprk_watch:
+      # Optional, counter and checksum ignored: only "did a frame arrive" matters, and a missing or restarting stream
+      # must never touch CAN validity
+      for parser, names in ((cp, ("SPAS1", "SPAS2", "APRK_DIAG_RESP")), (cp_alt, ("APRK_DIAG_RESP",))):
+        for name in names if parser is not None else ():
+          msg = parser.dbc.name_to_msg.get(name)
+          if msg is not None and msg.address not in parser.message_states:
+            parser._add_message(name, math.nan, ignore_counter=True)
+            parser.message_states[msg.address].ignore_checksum = True
+      self.aprk_watch = True
+    self.can_nanos = cp._last_update_nanos
+    self.aprk_stock_nanos = max((cp.ts_nanos[n]["COUNTER"] for n in ("SPAS1", "SPAS2") if n in cp.ts_nanos), default=0)
+    for parser in (cp, cp_alt):
+      replies = parser.vl_all.get("APRK_DIAG_RESP") if parser is not None else None
+      if replies and any(sid == 0x50 and sub == 0x03 for sid, sub in zip(replies["SID"], replies["SUB"])):
+        self.aprk_ack_nanos = parser._last_update_nanos
+
+  def update_canfd(self, can_parsers) -> structs.CarState:
+    cp = can_parsers[Bus.pt]
+    cp_cam = can_parsers[Bus.cam]
+    cp_alt = can_parsers[Bus.alt] if Bus.alt in can_parsers else None
+    if self.aprk_enabled:
+      self._update_aprk(cp, cp_alt)
+
+    ret = structs.CarState()
+    ret.steeringTouch = self.steering_touch.update(cp)
+
+    if self.CP.extFlags & HyundaiExtFlags.EV_MODE_STATUS_230:
+      ret.evModeActive, ret.evModeValid = _get_ev_mode_state(cp)
+
+    self.is_metric = cp.vl["CRUISE_BUTTONS_ALT"]["DISTANCE_UNIT"] != 1
+    speed_factor = CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS
+
+    if self.CP.flags & (HyundaiFlags.EV | HyundaiFlags.HYBRID):
+      offset = 255. if self.CP.flags & HyundaiFlags.EV else 1023.
+      ret.gas = cp.vl[self.accelerator_msg_canfd]["ACCELERATOR_PEDAL"] / offset if not self.use_accelerator else 0 if self.accelerator is None else self.accelerator["ACCELERATOR_PEDAL"] / offset
+      ret.gasPressed = ret.gas > 1e-5
+    else:
+      ret.gasPressed = bool(cp.vl[self.accelerator_msg_canfd]["ACCELERATOR_PEDAL_PRESSED"]) if not self.use_accelerator else False if self.accelerator is None else bool(self.accelerator["ACCELERATOR_PEDAL_PRESSED"])
+
+    ret.brakePressed = cp.vl["TCS"]["DriverBraking"] == 1
+    ret.parkingBrake = is_canfd_parking_brake_active(cp.vl["TCS"]["ESC_PrkBrkActvSta"])
+    #print(cp.vl["TCS"], cp.vl_all["TCS"]["DriverBraking"][-10:])
+
+    if self.doors_seatbelts is not None:
+      ret.doorOpen = self.doors_seatbelts["DRIVER_DOOR"] == 1
+      ret.seatbeltUnlatched = self.doors_seatbelts["DRIVER_SEATBELT"] == 0
+
+    gear = cp.vl[self.gear_msg_canfd]["GEAR"] if not self.use_accelerator else 0 if self.accelerator is None else self.accelerator["GEAR"]
+    ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(gear))
+
+    if self.TPMS:
+      tpms_unit = cp.vl["TPMS"]["UNIT"] * 0.725 if int(cp.vl["TPMS"]["UNIT"]) > 0 else 1.
+      ret.tpms.fl = tpms_unit * cp.vl["TPMS"]["PRESSURE_FL"]
+      ret.tpms.fr = tpms_unit * cp.vl["TPMS"]["PRESSURE_FR"]
+      ret.tpms.rl = tpms_unit * cp.vl["TPMS"]["PRESSURE_RL"]
+      ret.tpms.rr = tpms_unit * cp.vl["TPMS"]["PRESSURE_RR"]
+
+    # TODO: figure out positions
+    ret.wheelSpeeds = self.get_wheel_speeds(
+      cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_1"],
+      cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_2"],
+      cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_3"],
+      cp.vl["WHEEL_SPEEDS"]["WHEEL_SPEED_4"],
+    )
+    ret.vEgoRaw = (ret.wheelSpeeds.fl + ret.wheelSpeeds.fr + ret.wheelSpeeds.rl + ret.wheelSpeeds.rr) / 4.
+    ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
+    ret.vehicleGps = self.vehicle_gps.update(cp, ret.vEgoRaw, ret.gearShifter == GearShifter.reverse)
+    ret.standstill = ret.wheelSpeeds.fl <= STANDSTILL_THRESHOLD and ret.wheelSpeeds.rr <= STANDSTILL_THRESHOLD
+
+    now = max(cp._last_update_nanos, cp_cam._last_update_nanos)
+    if self.canfd_ev4_navi:
+      ret.vehicleNaviCurrentLane, ret.vehicleNaviLaneCount = ev4_lane_position(cp_cam, now)
+    lamp = fresh_values(cp, "BRAKE_LIGHT_412", 0x412, 8, now, 300_000_000)
+    brake_light_412 = lamp is not None and lamp["STOP_LAMP"] == 1
+    ret.brakeLights = ret.brakePressed or cp.vl["TCS"]["BrakeLight"] == 1 or brake_light_412 or ret.aEgo < -0.5
+    imu = fresh_values(cp, "IMU_01_10MS", 0x04A, 32, now)
+    if imu is not None:
+      ret.yawRate = math.radians(imu["IMU_YawRtVal"])
+
+    ret.steeringRateDeg = cp.vl["STEERING_SENSORS"]["STEERING_RATE"]
+
+    # steering angle deg값이 이상함. mdps값이 더 신뢰가 가는듯.. torque steering 차량도 확인해야함.
+    #ret.steeringAngleDeg = cp.vl["STEERING_SENSORS"]["STEERING_ANGLE"] * -1
+    #ret.steeringAngleDeg = cp.vl["MDPS"]["STEERING_ANGLE"] * -1
+    if self.CP.flags & HyundaiFlags.ANGLE_CONTROL:
+      ret.steeringAngleDeg = cp.vl["MDPS"]["STEERING_ANGLE_2"] * -1
+    else:
+      ret.steeringAngleDeg = cp.vl["STEERING_SENSORS"]["STEERING_ANGLE"] * -1
+
+    # 0x125 carries an unsigned magnitude on this shared CAN-FD layout.
+    # Derive its direction from that same sensor, including angle-control cars.
+    ret.steeringRateDeg = self.steering_rate_sign.update(cp, now)
+
+    trailer_signal = self.trailer_status is not None and self.trailer_status["TRAILER_CONNECTED"] != 0
+    if trailer_signal:
+      # Rising edge is immediate so trailer-specific behavior is preserved.
+      self.trailer_timeout_cnt = 0
+      self.trailer_connected = True
+    elif self.trailer_connected:
+      # During ignition-off, the trailer bit can clear before the cluster shuts down.
+      # Keep suppression active through that transient, while still detecting a real
+      # disconnect after 5 seconds at the 100 Hz CarState update rate.
+      self.trailer_timeout_cnt += 1
+      if self.trailer_timeout_cnt > TRAILER_DISCONNECT_GRACE_FRAMES:
+        self.trailer_connected = False
+    else:
+      self.trailer_timeout_cnt = 0
+
+    ret.trailerConnected = self.trailer_connected
+
+    if self.trailer_connected != self.trailer_connected_prev:
+      print(f"[TRAILER_DEBUG] connected={self.trailer_connected} timeout={self.trailer_timeout_cnt}")
+      self.trailer_connected_prev = self.trailer_connected
+
+    ret.steeringTorque = cp.vl["MDPS"]["STEERING_COL_TORQUE"]
+    ret.steeringTorqueEps = cp.vl["MDPS"]["STEERING_OUT_TORQUE"]
+    ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > self.params.STEER_THRESHOLD, 5)
+    ret.steerFaultTemporary = cp.vl["MDPS"]["LKA_FAULT"] != 0 or cp.vl["MDPS"]["LFA2_FAULT"] != 0
+    #ret.steerFaultTemporary = False
+
+    self._update_blinker_stalks(ret)
+
+    blinkers_info = self.blinkers if self.blinkers is not None else self.blinkers_alt if self.blinkers_alt is not None else None
+    if blinkers_info is not None:
+      left_blinker_lamp = blinkers_info["LEFT_LAMP"] or blinkers_info["LEFT_LAMP_ALT"]
+      right_blinker_lamp = blinkers_info["RIGHT_LAMP"] or blinkers_info["RIGHT_LAMP_ALT"]
+      ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_lamp(50, left_blinker_lamp, right_blinker_lamp)
+      ret.blinkerLamp = 1 if left_blinker_lamp else 2 if right_blinker_lamp else 0
+
+    if self.CP.enableBsm:
+      if self.cp_bsm is None:
+        if 442 in cp.seen_addresses:
+          self.cp_bsm = cp
+          print("######## BSM in ECAN")
+        elif 442 in cp_cam.seen_addresses:
+          self.cp_bsm = cp_cam
+          print("######## BSM in CAM")
+      else:
+        bsm_info = self.cp_bsm.vl["BLINDSPOTS_REAR_CORNERS"]
+        ret.leftBlindspot = (bsm_info["FL_INDICATOR"] + bsm_info["INDICATOR_LEFT_TWO"] + bsm_info["INDICATOR_LEFT_FOUR"]) > 0
+        ret.rightBlindspot = (bsm_info["FR_INDICATOR"] + bsm_info["INDICATOR_RIGHT_TWO"] + bsm_info["INDICATOR_RIGHT_FOUR"]) > 0
+      front = front_bsd(self.cp_bsm_front, now)
+      if front is not None:
+        ret.leftBlindspot |= front[0]
+        ret.rightBlindspot |= front[1]
+
+    prev_main_buttons = self.main_buttons[-1]
+    if self.cruise_buttons_alt2 is not None:
+      self.main_buttons.extend([1 if int(self.cruise_buttons_alt2.get("CRUISE_BUTTONS", 0)) == 8 else 0])
+    else:
+      adaptive_main = cp.vl_all[self.cruise_btns_msg_canfd]["ADAPTIVE_CRUISE_MAIN_BTN"]
+      normal_main = cp.vl_all[self.cruise_btns_msg_canfd]["NORMAL_CRUISE_MAIN_BTN"]
+      self.main_buttons.extend(int(adaptive or normal) for adaptive, normal in zip(adaptive_main, normal_main, strict=True))
+    main_button_released = self.main_buttons[-1] != prev_main_buttons and not self.main_buttons[-1]
+
+    # cruise state
+    if self.cruise_buttons_alt2 is not None:
+      cruise_button = self.cruise_buttons_alt2["CRUISE_BUTTONS"]
+    else:
+      cruise_button = cp.vl[self.cruise_btns_msg_canfd]["CRUISE_BUTTONS"]
+    if self.CP.flags & HyundaiFlags.CAMERA_SCC.value:
+      self.MainMode_ACC = cp_cam.vl["SCC_CONTROL"]["MainMode_ACC"] == 1
+      self.ACCMode = cp_cam.vl["SCC_CONTROL"]["ACCMode"]
+      self.LFA_ICON = cp_cam.vl["LFAHDA_CLUSTER"]["HDA_LFA_SymSta"]
+      self._update_stock_adopt(0x1A0 in cp_cam.seen_addresses, cp_cam.vl["SCC_CONTROL"]["VSetDis"] * speed_factor,
+                               cruise_button == Buttons.CANCEL or bool(self.main_buttons[-1]) or main_button_released
+                               or self.out.cruiseCancelState or self.out.activateCruise < 0)
+    self._update_canfd_main_enabled(cruise_button, main_button_released)
+    # CAN FD cars enable on main button press, set available if no TCS faults preventing engagement
+    ret.cruiseState.available = self.main_enabled and self.controls_ready_count >= READY_COUNT_OK #cp.vl["TCS"]["ACCEnable"] == 0
+
+    avh_state = cp.vl["ESP_STATUS"]["AVH_Sta"]
+    self.canfdSccHoldActive = avh_state == 1
+    avh_lamp = cp.vl["ESP_STATUS"]["AVH_LAMP"]
+    ret.brakeHoldActive, self.canfdAvhReleaseGraceFrames = update_canfd_auto_hold_interlock_state(
+      avh_state, avh_lamp, self.canfdOemBrakeHoldLatched, self.canfdAvhReleaseGraceFrames,
+    )
+    self.canfdOemBrakeHoldLatched = ret.brakeHoldActive
+    if self.CP.openpilotLongitudinalControl:
+      # These are not used for engage/disengage since openpilot keeps track of state using the buttons
+      acc_req = cp.vl["TCS"]["ACC_REQ"]
+      ret.cruiseState.enabled = acc_req == 1
+      ret.cruiseState.standstill = False
+      cp_cruise_info = cp_cam if self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC else cp
+      scc = fresh_values(cp_cruise_info, "SCC_CONTROL", 0x1A0, 32, now)
+      if scc is not None and scc["MainMode_ACC"] == 1 and 1 <= scc["DISTANCE_SETTING"] <= 4:
+        ret.pcmCruiseGap = int(scc["DISTANCE_SETTING"])
+    else:
+      cp_cruise_info = cp_cam if self.CP.flags & HyundaiFlags.CANFD_CAMERA_SCC else cp
+      ret.cruiseState.enabled = cp_cruise_info.vl["SCC_CONTROL"]["ACCMode"] in (1, 2)
+      if cp_cruise_info.vl["SCC_CONTROL"]["MainMode_ACC"] == 1: # carrot
+        ret.cruiseState.available = self.main_enabled = True
+        ret.pcmCruiseGap = int(np.clip(cp_cruise_info.vl["SCC_CONTROL"]["DISTANCE_SETTING"], 1, 4))
+      ret.cruiseState.standstill = cp_cruise_info.vl["SCC_CONTROL"]["InfoDisplay"] >= 4
+      ret.cruiseState.speed = cp_cruise_info.vl["SCC_CONTROL"]["VSetDis"] * speed_factor
+
+    # The optional 250m trigger uses OEM BSD independently of corner display data.
+    if self.CP.enableBsm:
+      ret.tbtRearInputsAvailable, ret.tbtRightRearBlocked = tbt_bsd_inputs(
+        self.cp_bsm, now, self.cp_bsm_front)
+
+    speed_limit_cam = False
+    corner = False
+    corner_infos = [info for info in (self.adrv_0x1ea, self.ccnc_0x162) if info is not None]
+    if corner_infos:
+      def corner_max(signal):
+        return max(info[signal] for info in corner_infos)
+
+      ret.leftLongDist = self.lf_distance = corner_max("LF_DETECT_DISTANCE")
+      ret.rightLongDist = self.rf_distance = corner_max("RF_DETECT_DISTANCE")
+      self.lr_distance = corner_max("LR_DETECT_DISTANCE")
+      self.rr_distance = corner_max("RR_DETECT_DISTANCE")
+      ret.leftLatDist = corner_max("LF_DETECT_LATERAL")
+      ret.rightLatDist = corner_max("RF_DETECT_LATERAL")
+      ret.leftRearLongDist = self.lr_distance
+      ret.rightRearLongDist = self.rr_distance
+      ret.leftRearLatDist = corner_max("LR_DETECT_LATERAL")
+      ret.rightRearLatDist = corner_max("RR_DETECT_LATERAL")
+      corner = True
+    if corner:
+      raw_corner_radar_enabled = (
+        self.op_params.get_int("EnableCornerRadar") > 0 and
+        bool(self.CP.extFlags & (HyundaiExtFlags.CORNER_RADAR_OBJECTS_235.value |
+                                 HyundaiExtFlags.CORNER_RADAR_OBJECTS_180.value))
+      )
+      left_front_block = (not raw_corner_radar_enabled) and 0 < ret.leftLongDist < 7.0
+      right_front_block = (not raw_corner_radar_enabled) and 0 < ret.rightLongDist < 7.0
+      rear_block_dist = 5.0 if raw_corner_radar_enabled else 7.0
+      left_rear_block = 0 < self.lr_distance < rear_block_dist
+      right_rear_block = 0 < self.rr_distance < rear_block_dist
+      left_block = left_front_block or left_rear_block
+      right_block = right_front_block or right_rear_block
+      if left_block:
+        ret.leftBlindspot = True
+      if right_block:
+        ret.rightBlindspot = True
+
+    if self.hda_info_4a3 is not None:
+      speedLimit = self.hda_info_4a3["SPEED_LIMIT"]
+      if not self.is_metric:
+        speedLimit *= CV.MPH_TO_KPH
+      ret.speedLimit = speedLimit if speedLimit < 255 else 0
+      if int(self.hda_info_4a3["MapSource"]) == 2:
+        speed_limit_cam = True
+
+      if self.time_zone == "UTC":
+        country_code = int(self.hda_info_4a3["CountryCode"])
+        self.time_zone = ZoneInfo(NUMERIC_TO_TZ.get(country_code, "UTC"))
+
+    if self.canfd_wrapped_navi:
+      speed_limit_cam = self._update_pv5_camera_warning(cp, cp_alt)
+
+    ret.gearStep = cp.vl["GEAR"]["GEAR_STEP"] if self.GEAR else 0
+    if 1 <= ret.gearStep <= 8 and ret.gearShifter == GearShifter.unknown:
+      ret.gearShifter = GearShifter.drive
+    if self.GEAR_ALT:
+      gear_step_alt = int(cp.vl["GEAR_ALT"]["GEAR_STEP"])
+      ret.gearStep = gear_step_alt
+      if self.CP.carFingerprint == CAR.GENESIS_GV80 and not (ret.gearShifter == GearShifter.drive and 1 <= gear_step_alt <= 8):
+        ret.gearStep = 0
+
+    lane_info = self.cam_0x2a4 if self.cam_0x2a4 is not None else self.cam_0x362
+    ret.laneLineInfoMonoTime = lane_line_time((self.cp_cam, self.cp_alt), lane_info)
+
+    if lane_info is not None:
+      left_lane_prob = lane_info["LEFT_LANE_PROB"]
+      right_lane_prob = lane_info["RIGHT_LANE_PROB"]
+      left_lane_type = lane_info["LEFT_LANE_TYPE"] # 0: dashed, 1: solid, 2: undecided, 3: road edge, 4: DLM Inner Solid, 5: DLM InnerDashed, 6:DLM Inner Undecided, 7: Botts Dots, 8: Barrier
+      right_lane_type = lane_info["RIGHT_LANE_TYPE"]
+      left_lane_color = lane_info["LEFT_LANE_COLOR"]  # 0: none, 1: white, 2: yellow, 3: blue
+      right_lane_color = lane_info["RIGHT_LANE_COLOR"]
+      left_lane_info = left_lane_color * 10 + left_lane_type
+      right_lane_info = right_lane_color * 10 + right_lane_type
+      ret.leftLaneLine = left_lane_info
+      ret.rightLaneLine = right_lane_info
+
+    # Manual Speed Limit Assist is a feature that replaces non-adaptive cruise control on EV CAN FD platforms.
+    # It limits the vehicle speed, overridable by pressing the accelerator past a certain point.
+    # The car will brake, but does not respect positive acceleration commands in this mode
+    # TODO: find this message on ICE & HYBRID cars + cruise control signals (if exists)
+    if self.CP.flags & HyundaiFlags.EV:
+      if self.manual_speed_limit_assist is not None:
+        #ret.cruiseState.nonAdaptive = cp.vl["MANUAL_SPEED_LIMIT_ASSIST"]["MSLA_ENABLED"] == 1
+        ret.cruiseState.nonAdaptive = self.manual_speed_limit_assist["MSLA_ENABLED"] == 1
+
+    if self.LOCAL_TIME and self.time_zone != "UTC":
+      lt = cp.vl["LOCAL_TIME"]
+      y, m, d, H, M, S = int(lt["YEAR"]) + 2000, int(lt["MONTH"]), int(lt["DATE"]), int(lt["HOURS"]), int(lt["MINUTES"]), int(lt["SECONDS"])
+      try:
+        dt_local = datetime(y, m, d, H, M, S, tzinfo=self.time_zone)
+        ret.datetime = int(dt_local.timestamp() * 1000)
+      except:
+        #print(f"Error parsing local time: {y}-{m}-{d} {H}:{M}:{S} in {self.time_zone}")
+        pass
+
+    prev_cruise_buttons = self.cruise_buttons[-1]
+    #self.cruise_buttons.extend(cp.vl_all[self.cruise_btns_msg_canfd]["CRUISE_BUTTONS"])
+    #carrot {{
+
+    if self.cruise_buttons_alt2 is not None:
+      if int(self.cruise_buttons_alt2.get("LFA_BTN", 0)) == 1:
+        cruise_button = [Buttons.LFA_BUTTON]
+      else:
+        v = int(self.cruise_buttons_alt2.get("CRUISE_BUTTONS", 0))
+        cruise_button = [v if v < 5 else Buttons.NONE]
+    elif cp.vl[self.cruise_btns_msg_canfd]["LFA_BTN"]:
+      cruise_button = [Buttons.LFA_BUTTON]
+    else:
+      cruise_button = cp.vl_all[self.cruise_btns_msg_canfd]["CRUISE_BUTTONS"]
+
+    self.cruise_buttons.extend(cruise_button)
+    # }} carrot
+
+
+    #if self.cruise_btns_msg_canfd in cp.vl:
+    #  self.cruise_buttons_msg = copy.copy(cp.vl[self.cruise_btns_msg_canfd])
+    """
+    if self.cruise_btns_msg_canfd in cp.vl: #carrot
+      if not cp.vl[self.cruise_btns_msg_canfd]["CRUISE_BUTTONS"]:
+        pass
+        #print("empty cruise btns...")
+      else:
+        self.cruise_buttons_msg = copy.copy(cp.vl[self.cruise_btns_msg_canfd])
+     """
+    self.buttons_counter = cp.vl[self.cruise_btns_msg_canfd]["COUNTER"]
+    ret.accFaulted = cp.vl["TCS"]["ACCEnable"] != 0  # 0 ACC CONTROL ENABLED, 1-3 ACC CONTROL DISABLED
+
+    speed_conv = CV.KPH_TO_MS # if self.is_metric else CV.MPH_TO_MS
+    cluSpeed = cp.vl["CRUISE_BUTTONS_ALT"]["CLU_SPEED"]
+    ret.vEgoCluster = cluSpeed  * speed_conv # MPH단위에서도 KPH로 나오는듯..
+    vEgoClu, aEgoClu = self.update_clu_speed_kf(ret.vEgoCluster)
+    ret.vCluRatio = (ret.vEgo / vEgoClu) if (vEgoClu > 3. and ret.vEgo > 3.) else 1.0
+
+    distance_time_changed = self._update_vehicle_speed_camera_params()
+    speedcam_warning_active, speedcam_warning_speed = speed_limit_cam, ret.speedLimit
+    speed_limit_cam = self._update_vehicle_navi_events(cp, ret, speed_limit_cam, cp_alt) or speed_limit_cam
+    speedcam_accel_rising = self.cruise_buttons[-1] == Buttons.RES_ACCEL and prev_cruise_buttons != Buttons.RES_ACCEL
+    speedcam_gas_tok = self._update_speedcam_gas_tok(ret.gasPressed)
+    speed_limit_cam = self._apply_speedcam_policy(ret, speed_limit_cam, speedcam_warning_active, speedcam_warning_speed,
+                                                  speedcam_accel_rising, speedcam_gas_tok)
+    self._apply_speedcam_bump_cancel(ret, speedcam_accel_rising, speedcam_gas_tok)
+    self.update_speed_limit(ret, speed_limit_cam, distance_time_changed)
+    speedcam_decel_long_press = self._update_speedcam_decel_long_press()
+    self._apply_section_average(ret, speedcam_accel_rising, speedcam_gas_tok, speedcam_decel_long_press)
+
+    paddle_button = self.paddle_button_prev
+    if self.cruise_btns_msg_canfd == "CRUISE_BUTTONS":
+      paddle_button = 1 if cp.vl["CRUISE_BUTTONS"]["LEFT_PADDLE"] == 1 else 2 if cp.vl["CRUISE_BUTTONS"]["RIGHT_PADDLE"] == 1 else 0
+    elif self.gear_msg_canfd == "GEAR":
+      paddle_button = 1 if cp.vl["GEAR"]["LEFT_PADDLE"] == 1 else 2 if cp.vl["GEAR"]["RIGHT_PADDLE"] == 1 else 0
+    # A held paddle reads 0 for 0.1-0.2 s every few frames; bridge 0.3 s so SCC does not re-engage under the
+    # still-held paddle (that re-engage raised the cluster's "paddle shifter conditions not met" popup, 11-03 18:24).
+    self.paddle_hold_frames = 30 if paddle_button > 0 else max(0, self.paddle_hold_frames - 1)
+
+    # Filter the Python list before the single capnp assignment: re-assigning a
+    # capnp list field from itself clears the source first and zeroes every event.
+    ret.buttonEvents = self._hold_speedcam_decel(self._swallow_speedcam_accel([
+      *create_button_events(self.cruise_buttons[-1], prev_cruise_buttons, BUTTONS_DICT),
+      *create_button_events(paddle_button, self.paddle_button_prev, {1: ButtonType.paddleLeft, 2: ButtonType.paddleRight}),
+      *create_button_events(self.main_buttons[-1], prev_main_buttons, {1: ButtonType.mainCruise})]), speedcam_decel_long_press)
+
+    self.paddle_button_prev = paddle_button
+
+    return ret
+
+  def get_can_parsers_canfd(self, CP):
+    # Register stock-navigation position/route/profile messages as optional
+    # from startup so dynamic fingerprint timing cannot miss sparse profiles.
+    wrapped_navi = CP.carFingerprint == CAR.KIA_PV5
+    ev4_navi = CP.carFingerprint == CAR.KIA_EV4
+    if wrapped_navi:
+      msgs = [(CANFD_HDA_INFO_MSG, math.nan), (CANFD_NAVI_POSITION_MSG, math.nan),
+              (CANFD_NAVI_PROFILE_MSG, math.nan),
+              (CANFD_NAVI_SEGMENT_MSG, math.nan), (CANFD_NAVI_PROSHORT_MSG, math.nan),
+              (CANFD_NAVI_RAMP_MSG, math.nan), (CANFD_NAVI_STUB_MSG, math.nan),
+              (CANFD_NAVI_TBT_MSG, math.nan)]
+      alt_msgs = [(CANFD_NAVI_STATUS_MSG, math.nan)]
+    elif ev4_navi:
+      msgs = [(CANFD_HDA_INFO_MSG, math.nan), (CANFD_NAVI_POSITION_MSG, math.nan),
+              (CANFD_NAVI_SEGMENT_MSG, math.nan), (CANFD_NAVI_PROFILE_MSG, math.nan),
+              (CANFD_NAVI_PROSHORT_MSG, math.nan), (CANFD_NAVI_RAMP_MSG, math.nan),
+              (CANFD_NAVI_STUB_MSG, math.nan), (CANFD_NAVI_TBT_MSG, math.nan)]
+      alt_msgs = [(CANFD_NAVI_STATUS_MSG, math.nan)]
+    else:
+      msgs = [
+        ("HDA_INFO_4A3", math.nan),
+        ("NEW_MSG_4B4", math.nan),
+        ("NEW_MSG_4B9", math.nan),
+        ("NEW_MSG_4BE", math.nan),
+        (LEGACY_NAVI_SEGMENT_4B5_MSG, math.nan),
+        (LEGACY_NAVI_POSITION_4DE_MSG, math.nan),
+        (LEGACY_NAVI_PROSHORT_MSG, math.nan),
+        (LEGACY_NAVI_PROSHORT_4B7_MSG, math.nan),
+        (LEGACY_NAVI_RAMP_4B0_MSG, math.nan),
+        (LEGACY_NAVI_STUB_MSG, math.nan),
+      ]
+      alt_msgs = []
+    msgs.append((LEGACY_NAVI_PROFILE_4B8_MSG, math.nan))
+    if not (CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS):
+      # TODO: this can be removed once we add dynamic support to vl_all
+      msgs += [
+        ("CRUISE_BUTTONS", 50)
+      ]
+
+    CAN = CanBus(CP)
+    tbt_dbc = CANFD_NAVI_TBT_DBC if ev4_navi or wrapped_navi else None
+    pt_parser = register_vehicle_gps(CANParser(DBC[CP.carFingerprint][Bus.pt], msgs, CAN.ECAN, dbc_overlay=tbt_dbc))
+    # Validate route, turn and liveness frame sizes before they enter vl_all,
+    # including malformed frames followed by a valid frame in the same batch.
+    nav_addresses = (0x09A, 0x099, 0x363, 0x364) if ev4_navi or wrapped_navi else (0x4BF, 0x4B9, 0x4B4, 0x4A3)
+    for address in nav_addresses:
+      pt_parser.message_states[address].enforce_size = True
+    if CP.extFlags & HyundaiExtFlags.EV_MODE_STATUS_230:
+      # Display-only while the signal is fleet-validated: checksum and freshness
+      # gate the value without making a counter/alive fault disable controls.
+      pt_parser._add_message(EV_MODE_STATUS_MSG, math.nan, ignore_counter=True)
+
+    parsers = {
+      Bus.pt: pt_parser,
+      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CAN.CAM),
+      Bus.alt: CANParser(DBC[CP.carFingerprint][Bus.pt], alt_msgs, CAN.ACAN),
+    }
+    if not (ev4_navi or wrapped_navi):
+      navi_parser = CANParser(CANFD_NAVI_TBT_DBC, [(CANFD_NAVI_TBT_MSG, math.nan)], CAN.ECAN)
+      parsers[Bus.navi] = navi_parser
+      # Existing tooling can build the parser set without a CarState instance.
+      if self is not None:
+        self.vehicle_navi_tbt_parser = navi_parser
+    return parsers
+
+  def get_can_parsers(self, CP):
+    if CP.flags & HyundaiFlags.CANFD:
+      return self.get_can_parsers_canfd(CP)
+
+    parsers = {
+      # EMS21 carries SCR_UREA_LEVEL on diesel platforms. NaN frequency makes
+      # it optional, so gasoline/EV platforms do not fail CAN validity.
+      Bus.pt: register_vehicle_gps(CANParser(DBC[CP.carFingerprint][Bus.pt], [("EMS21", math.nan)], 0)),
+      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], 2),
+    }
+    pedal_interceptor_params = get_pedal_interceptor_params(CP)
+    if pedal_interceptor_params is not None:
+      parsers[Bus.party] = CANParser(pedal_interceptor_params.dbc_name, [("GAS_SENSOR", PEDAL_INTERCEPTOR_RX_FREQUENCY)],
+                                    PEDAL_INTERCEPTOR_BUS)
+      # Register the configured OEM CC input at its actual receive rate.
+      parsers[Bus.pt]._add_message(pedal_interceptor_params.cruise_ready[0], 10)
+    return parsers
