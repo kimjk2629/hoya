@@ -750,8 +750,8 @@ class CarState(CarStateBase):
           cp_cruise = self.cp_cam if self.CP.flags & HyundaiFlags.CAMERA_SCC else self.cp
           scc_messages_expected = not self.CP.openpilotLongitudinalControl or self.CP.flags & HyundaiFlags.CAMERA_SCC
           if scc_messages_expected:
-            add_and_cache(cp_cruise, "SCC11", "scc11")
-            add_and_cache(cp_cruise, "SCC12", "scc12")
+            add_and_cache(cp_cruise, "SCC11", "scc11", freq=10)  # 타임아웃 1.0s (기본 0.2s는 CAN 끊김에 너무 민감)
+            add_and_cache(cp_cruise, "SCC12", "scc12", freq=10)
             # SCC13/SCC14는 TX 템플릿 복사용이라 끊겨도 canValid에 영향을 주면 안 됨
             # (nan = ignore_alive, EMS21과 동일 방식). 5Hz인 SCC13은 약 2초 끊김만으로 canError 발생했음
             add_and_cache(cp_cruise, "SCC13", "scc13", freq=math.nan)
